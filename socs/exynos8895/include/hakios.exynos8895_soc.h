@@ -27,6 +27,8 @@
 #define EXYNOS_ACPM_SRAM_SIZE                 0xB400         /* B */
 #define EXYNOS_ACPM_SRAM_FIRST                0              /* guess: nothing known to fault */
 #define EXYNOS_ACPM_INITDATA                  0x2850         /* B */
+#define EXYNOS_ACPM_FVMAP_OFFSET              0              /* B: no fvmap_offset in DT */
+#define EXYNOS_DVFS_CPUCL0_IS_BIG             1              /* B: cpucl0=M2 (2), cpucl1=A53 (3) */
 
 /* UFS */
 #define EXYNOS_UFS_HCI_PA                     0x11120000UL   /* B */
@@ -51,5 +53,13 @@
 
 /* Video */
 #define EXYNOS_MFC_PA                         0x13CE0000UL   /* B */
+
+/* ALIVE GPIO (pinctrl_alive) and keys */
+#define EXYNOS_GPIO_ALIVE_PA                  0x164B0000UL   /* B */
+#define EXYNOS_KEYS_BANK_GPA0                 0x020          /* B */
+#define EXYNOS_KEYS_BANK_GPA2                 0x060          /* B */
+
+/* Touch: S6SY761 on hsi2c_23 (USI09, already ungated & muxed by shim/dreamlte) */
+#define EXYNOS_TOUCH_HSI2C_PA                 0x108E0000UL   /* B */
 
 #endif /* _SYS_HAKIOS_EXYNOS8895_SOC_H_ */

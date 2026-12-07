@@ -34,11 +34,22 @@
 /* (every line also goes to the loader's log, as in the other drivers: see drivers/input/hakios.buttons.c) */
 
 /* ---- where things are ---- */
+#ifdef EXYNOS_GPIO_ALIVE_PA
+#define ALIVE_PA                EXYNOS_GPIO_ALIVE_PA
+#else
 #define ALIVE_PA                0x14050000UL
+#endif
 #define GPA1                    0x040
 #define IRQ_PIN                 0
 #define CHIP                    0x48
 
+#ifdef EXYNOS_TOUCH_HSI2C_PA
+static struct hakios_hsi2c bus = {
+	.name = "s6sy761",
+	.regs_pa = EXYNOS_TOUCH_HSI2C_PA,
+	.ipclk_mhz = 26, .bus_hz = 400000,
+};
+#else
 /*
  * Addresses:
  *   HSI2C (USI03)      0x104B0000
@@ -59,6 +70,7 @@ static struct hakios_hsi2c bus = {
 	.pins_mask = 0xffu << 16, .pins_want = 0x22u << 16,
 	.ipclk_mhz = 400, .bus_hz = 400000,       /* CMU divider 0 on the 400 MHz branch, as seen on the phone */
 };
+#endif
 
 /* ---- the chip ---- */
 
@@ -292,6 +304,13 @@ irq_low(void)
  * Set one of the two supplies, through ACPM (drivers/soc/exynos/hakios.exynos_acpm.c). Only those bits of only those
  * two registers are written, and each is read back.
  */
+#ifdef EXYNOS_TOUCH_HSI2C_PA
+static bool
+power_cycle(void)
+{
+	return false;
+}
+#else
 static bool
 ldo_set(uint8_t reg, bool on)
 {
@@ -341,6 +360,7 @@ power_cycle(void)
 	ok = ldo_set(LDO43_CTRL, true) && ok;
 	return ok;
 }
+#endif
 
 /* ---- the steps ---- */
 
@@ -372,7 +392,9 @@ touch_thread(void *arg, __unused wait_result_t wr_)
 
 	say("s6sy761: step 2: the clocks of USI03 on, USI03 to I2C, its pins to I2C\n");
 	hakios_hsi2c_power(&bus);
-	say("s6sy761: now: USI03 mode %x, gpp1 CON %x\n", *(volatile uint32_t *)bus.usi, *(volatile uint32_t *)bus.pins);
+	say("s6sy761: now: USI03 mode %x, gpp1 CON %x\n",
+	    bus.usi ? *(volatile uint32_t *)bus.usi : 0,
+	    bus.pins ? *(volatile uint32_t *)bus.pins : 0);
 	if (++step >= steps) {
 		goto out;
 	}

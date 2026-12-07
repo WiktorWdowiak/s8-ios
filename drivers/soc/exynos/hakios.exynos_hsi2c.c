@@ -164,7 +164,9 @@ hakios_hsi2c_reset(struct hakios_hsi2c *bus)
 {
 	vm_offset_t r = bus->regs;
 
-	wr(r, USI_CON, 0);
+	if (bus->usi_mode_pa != 0) {
+		wr(r, USI_CON, 0);
+	}
 	wr(r, INT_STAT, rd(r, INT_STAT));
 	wr(r, CTL, rd(r, CTL) | CTL_SW_RST);
 	delay(10);

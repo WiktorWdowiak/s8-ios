@@ -269,10 +269,15 @@ static void
 system_root(const char *dev)
 {
 	char devpath[96];
+	struct stat st;
 	int ok;
 
 	printf("\n-- the system image on /dev/%s as the root --\n", dev);
 	strcpy(devpath, join("/dev/", dev, ""));
+	mkdir("/flash", 0755);
+	for (int i = 0; i < 100 && stat(devpath, &st) != 0; i++) {
+		usleep(50000);
+	}
 	ok = mount("apfs", "/flash", MNT_RDONLY, devpath) == 0;
 	if (!ok) {
 		printf("  mount %s: %s\n", devpath, strerror(errno));

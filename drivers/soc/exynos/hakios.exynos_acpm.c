@@ -849,8 +849,12 @@ void hakios_exynos_dvfs_start(void);
 void
 hakios_exynos_dvfs_start(void)
 {
-	static const struct { const char *arg, *name; uint32_t index; } doms[] = {
-		{ "cpufreq_lit", "the A55s (cpucl0)", 2 }, { "cpufreq_big", "the M3s (cpucl1)", 3 },
+	static const struct { const char *arg, *name; uint32_t index; bool is_big; } doms[] = {
+#ifdef EXYNOS_DVFS_CPUCL0_IS_BIG
+		{ "cpufreq_lit", "the A53s (cpucl1)", 3, false }, { "cpufreq_big", "the M2s (cpucl0)", 2, true },
+#else
+		{ "cpufreq_lit", "the A55s (cpucl0)", 2, false }, { "cpufreq_big", "the M3s (cpucl1)", 3, true },
+#endif
 	};
 
 	hakios_exynos_bus_start();
@@ -869,7 +873,7 @@ hakios_exynos_dvfs_start(void)
 			printf("dvfs: no ACPM: %s left as they are\n", doms[i].name);
 			return;
 		}
-		held = doms[i].index == 3 ? ceil_big(want, ceil_why(&(struct ceil_in){ .guard = 0 })) : want;
+		held = doms[i].is_big ? ceil_big(want, ceil_why(&(struct ceil_in){ .guard = 0 })) : want;
 		e1 = hakios_acpm_dvfs_get(doms[i].index, &before);
 		e2 = hakios_acpm_dvfs_set(doms[i].index, held);
 		e3 = hakios_acpm_dvfs_get(doms[i].index, &after);

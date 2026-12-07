@@ -3180,7 +3180,40 @@ hc_layout_read(void)
 	int e = EIO;
 
 	if (hc_layout_ref == NULL || hc_layout_ref_blocks < 2) {
-		return "no reference read of the loader's to check this driver's layout against";
+		static const uint8_t read10_lba1[10] = { 0x28, 0, 0, 0, 0, 1, 0, 0, 1, 0 }; /* LBA 1, 1 block */
+		if (hc_soc->adopt != exynos_adopt) {
+			return "no reference read of the loader's to check this driver's layout against";
+		}
+		if (s->data_size < BLOCK) {
+			return "slot 0's page is too small for the layout read";
+		}
+		hc_pol.read_luns = 1;
+		for (int tries = 0; tries < 20 && e != 0 && !hc_dead; tries++) {
+			e = hc_scsi0(0, tur, sizeof(tur), 0, NULL, "LUN 0's TEST UNIT READY (layout read)", true);
+			if (e == EAGAIN || e == EIO) {
+				IOSleep(10);
+			} else if (e != 0) {
+				break;
+			}
+		}
+		if (e != 0) {
+			hc_pol.read_luns = saved;
+			return "LUN 0 does not answer TEST UNIT READY: no layout read";
+		}
+		memset(s->data, 0xa5, BLOCK);
+		memset(got, 0x5a, BLOCK);
+		e = hc_scsi0(0, read10_lba1, sizeof(read10_lba1), BLOCK, got, "the layout read (READ(10), LUN 0, LBA 1)", false);
+		hc_pol.read_luns = saved;
+		if (e != 0) {
+			hc_say("ufs: own: layout read: READ(10) of LUN 0's block 1 failed (%d; OCS %x, doorbell %08x, IS %08x)\n", e,
+			    hc_slots[SLOT_CONTROL].utrd[2] & 0xff, hc_read(UFSHC_UTRLDBR), hc_read(UFSHC_IS));
+			return "the layout read (READ(10) of LUN 0, LBA 1, this driver's descriptor) failed";
+		}
+		bool ok = memcmp(got, "EFI PART", 8) == 0;
+		hc_say("ufs: own: layout read: LUN 0's LBA 1 (PRDT %u bytes): \"%c%c%c%c%c%c%c%c\" (%s)\n",
+		    hc_soc->prd_entry, got[0], got[1], got[2], got[3], got[4], got[5], got[6], got[7],
+		    ok ? "GPT OK" : "bad");
+		return ok ? NULL : "the layout read (LUN 0, LBA 1) did not return a valid GPT";
 	}
 	if (s->data_size < sizeof(got)) {
 		return "slot 0's page is too small for the layout read";
@@ -3317,11 +3350,14 @@ hc_own_probe(const char *name, uint32_t mode, uint32_t step)
 	    (cap & CAP_64AS) ? "yes" : "no", hc_ver, hce, hcs, is, ie, baseu, base, db, rsr, tm_db);
 	uefi_pa = (uint64_t)baseu << 32 | base;
 
+	bool already_enabled = (hce & 1) != 0 ||
+	    (hc_soc->adopt == exynos_adopt && (hcs & (HCS_DP | HCS_UTRLRDY)) == (HCS_DP | HCS_UTRLRDY) && rsr != 0);
+
 	if (hc_ver < 0x200 || hc_ver >= 0x500) {
 		no = "a controller version other than 2.x, 3.x or 4.x";
 	} else if (hc_nutrs < 4) {
 		no = "fewer than 4 slots";
-	} else if (hce & 1) {
+	} else if (already_enabled) {
 		/* as UEFI left it (ShengUfs's checks, the task list's doorbell among them) */
 		if ((hcs & (HCS_DP | HCS_UTRLRDY)) != (HCS_DP | HCS_UTRLRDY)) {
 			no = "enabled, but no device present or the transfer list not ready";
@@ -3343,7 +3379,7 @@ hc_own_probe(const char *name, uint32_t mode, uint32_t step)
 				 * the layout read -- this driver's own READ of LUN 0's blocks 0-1 against the loader's -- does.
 				 */
 				hc_soc_own.prd_entry = 16;
-				if (hc_layout_ref == NULL && hc_step >= 4) {
+				if (hc_layout_ref == NULL && hc_step >= 4 && hc_soc->adopt != exynos_adopt) {
 					no = "UEFI's own read is not laid out as this driver would lay out its own, and no reference to "
 					    "read against";
 				} else {
@@ -3358,7 +3394,7 @@ hc_own_probe(const char *name, uint32_t mode, uint32_t step)
 				 * read fails; one on 16 reads. The layout read before anything else decides.
 				 */
 				hc_soc_own.prd_entry = 16;
-				if (hc_layout_ref == NULL && hc_step >= 4) {
+				if (hc_layout_ref == NULL && hc_step >= 4 && hc_soc->adopt != exynos_adopt) {
 					no = "no read of UEFI's to check this driver's layout against, and no reference to read against";
 				} else {
 					hc_say("ufs: own: no read of UEFI's to check this driver's layout against: PRDT entries of 16 "
@@ -3384,7 +3420,7 @@ hc_own_probe(const char *name, uint32_t mode, uint32_t step)
 	}
 	if (hc_step == 2) {
 		hc_stopped_at = 2;
-		if ((hce & 1) == 0) {
+		if (!already_enabled) {
 			hc_say("ufs: own: step 2 done: not enabled, so no link to look at, nothing changed; ufs_native_step=3 enables it "
 			    "here, starts the link and sends NOP OUT\n");
 			return false;
@@ -3398,7 +3434,7 @@ hc_own_probe(const char *name, uint32_t mode, uint32_t step)
 		    no == NULL ? "; ufs_native_step=3 puts this kernel's list in and sends NOP OUT" : "");
 		return false;
 	}
-	if ((hce & 1) == 0) {
+	if (!already_enabled) {
 		hc_enabled_here = true;
 		hc_say("ufs: own: the controller is not enabled (UEFI has no driver for it): enabling it here\n");
 		no = hc_enable_from_reset();
