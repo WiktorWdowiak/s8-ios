@@ -1,4 +1,26 @@
-# Scion
+# S8-iOS (`dreamlte` / SM-G950F)
+
+iOS 16.5 port for the **Samsung Galaxy S8 (`SM-G950F` / `dreamlte`, Exynos 8895, Mali-G71 MP20)**, based on [Scion-Project/scion-kernel](https://github.com/Scion-Project/scion-kernel) (`main`) and referencing [Floppikrob/ios-galaxy-s8](https://github.com/Floppikrob/ios-galaxy-s8), [Scion-Project/scion-starlte](https://github.com/Scion-Project/scion-starlte), and [danstronics/ios-s9plus-exynos](https://github.com/danstronics/ios-s9plus-exynos).
+
+- **Tracker:** [hackios.appaiproxy.com/device/s8](https://hackios.appaiproxy.com/device/s8)
+- **Session notes:** [HANDOFF.md](HANDOFF.md)
+
+## Galaxy S8 (`SM-G950F`) Status
+
+| Area | State | Details |
+|---|---|---|
+| **Boot to Home Screen** | **Works (iOS 16.5)** | Boots to SpringBoard Home Screen, Settings → General → About, and Spotlight / Emoji keyboard (~15–20 min on boot clocks) |
+| **CPU / SMP** | **Works** | All 8 cores online (`hw.ncpu = 8`, `hw.activecpu = 8` via `< 4 GB` PSCI trampoline); `exynos_acpm` / `cpufreq` in progress |
+| **Memory** | **Works** | 2 GiB high-bank RAM (`0x80000000` at `0x880000000`, `dram-size = 0x80000000`) |
+| **Storage** | **Works** | Native UFS (`ufs_SYSTEM` APFS root) + `ramfs` `/private/var` |
+| **Display** | **Works (CPU)** | `1440×2960` (`1125×2313` @3x) via `MiniIOMobileFramebuffer` (software rendering) |
+| **Touch + Buttons** | **Works** | `s6sy761` touchscreen (`hsi2c_23` / `USI09`) and `exynos_keys` (Power, Volume Up/Down, Bixby) |
+| **GPU (Mali-G71 MP20)** | In progress | OpenGL ES / Metal via Panfrost planned |
+| **Wi-Fi / BT / Audio** | Not started | `bcm4361` Wi-Fi/BT and `abox` / `cs47l93` audio pending |
+
+---
+
+# Scion (upstream)
 
 English · [中文](README.zh.md) · [Українська](README.uk.md)
 

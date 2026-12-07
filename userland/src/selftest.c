@@ -155,6 +155,9 @@ main(void)
 	put("kern.bootargs", scion_boot_line());       /* whole: about 1.1 KB on the S9, more than text() holds */
 	count("hw.ncpu");
 	count("hw.activecpu");
+	count("kern.hakios.acpm_ready");
+	count("kern.hakios.dvfs_lit_khz");
+	count("kern.hakios.dvfs_big_khz");
 	count("kern.hakios.fb_surface");
 	count("kern.hakios.touch_events");
 	wifi();

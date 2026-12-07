@@ -57,6 +57,7 @@
 #include <kern/thread.h>
 #include <stdarg.h>
 #include <sys/systm.h>
+#include <sys/sysctl.h>
 #include "hakios.exynos_cpufreq_ceiling.h"	/* (the M3s' rule above 1794000: cpufreq_big= too) */
 
 #define MBOX_PA         EXYNOS_APM_MBOX_PA
@@ -845,6 +846,15 @@ hakios_exynos_bus_start(void)
  * (drivers/power/exynos/hakios.exynos_cpufreq.c) sets both clusters' rates instead, and these two are not used. The M3s at
  * 1794000 at most here (no governor, so no over-current guard: hakios.exynos_cpufreq_ceiling.h's rule refuses).
  */
+static uint32_t dvfs_acpm_ok, dvfs_lit_khz, dvfs_big_khz;
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_UINT(_kern_hakios, OID_AUTO, acpm_ready, CTLFLAG_RD | CTLFLAG_LOCKED, &dvfs_acpm_ok, 0,
+    "Exynos ACPM ready");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, dvfs_lit_khz, CTLFLAG_RD | CTLFLAG_LOCKED, &dvfs_lit_khz, 0,
+    "LITTLE cluster DVFS kHz");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, dvfs_big_khz, CTLFLAG_RD | CTLFLAG_LOCKED, &dvfs_big_khz, 0,
+    "BIG cluster DVFS kHz");
+
 void hakios_exynos_dvfs_start(void);
 void
 hakios_exynos_dvfs_start(void)
@@ -873,10 +883,16 @@ hakios_exynos_dvfs_start(void)
 			printf("dvfs: no ACPM: %s left as they are\n", doms[i].name);
 			return;
 		}
+		dvfs_acpm_ok = 1;
 		held = doms[i].is_big ? ceil_big(want, ceil_why(&(struct ceil_in){ .guard = 0 })) : want;
 		e1 = hakios_acpm_dvfs_get(doms[i].index, &before);
 		e2 = hakios_acpm_dvfs_set(doms[i].index, held);
 		e3 = hakios_acpm_dvfs_get(doms[i].index, &after);
+		if (doms[i].is_big) {
+			dvfs_big_khz = after ? after : (e2 == 0 ? held : 0);
+		} else {
+			dvfs_lit_khz = after ? after : (e2 == 0 ? held : 0);
+		}
 		snprintf(line, sizeof(line), "dvfs: %s: %u kHz (%d) -> asked %u kHz (%d) -> now %u kHz (%d)%s\n", doms[i].name, before,
 		    e1, held, e2, after, e3, held < want ? "; cpufreq_big= held at 1794 MHz: needs ocp_guard=4 (docs/ios27/OCP.md)" : "");
 		printf("%s", line);
