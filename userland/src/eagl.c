@@ -1022,7 +1022,42 @@ surface_to_texture(struct eagl *e, struct image *image)
 		return;
 	}
 	base = planar ? IOSurfaceGetBaseAddressOfPlane(surface, image->plane) : IOSurfaceGetBaseAddress(surface);
-	if ((image->invert || alpha_first) && (flipped = calloc(row, (size_t)image->height)) != NULL) {
+	bool pack_tight = planar && (image->format == 0x1903 || image->format == 0x8227);
+	if (pack_tight) {
+		static uint8_t *pack_buf;
+		static size_t pack_cap;
+		size_t dst_row = (size_t)image->width * pixel;
+		size_t need = dst_row * (size_t)image->height;
+
+		if (need > pack_cap) {
+			uint8_t *nb = realloc(pack_buf, need);
+
+			if (nb != NULL) {
+				pack_buf = nb;
+				pack_cap = need;
+			}
+		}
+		if (pack_buf != NULL && need <= pack_cap) {
+			for (int tries = 0; tries < 2; tries++) {
+				uint32_t s1 = IOSurfaceGetSeed(surface);
+
+				for (GLsizei y = 0; y < image->height; y++) {
+					const uint8_t *from = base + row * (size_t)(image->invert ? image->height - 1 - y : y);
+					uint8_t *to = pack_buf + dst_row * (size_t)y;
+
+					memcpy(to, from, dst_row < row ? dst_row : row);
+				}
+				uint32_t s2 = IOSurfaceGetSeed(surface);
+
+				seed = s2;
+				if (s1 == s2) {
+					break;
+				}
+			}
+			row = dst_row;
+			base = pack_buf;
+		}
+	} else if ((image->invert || alpha_first) && (flipped = calloc(row, (size_t)image->height)) != NULL) {
 		for (GLsizei y = 0; y < image->height; y++) {
 			const uint8_t *from = base + row * (size_t)(image->invert ? image->height - 1 - y : y);
 			uint8_t *to = flipped + row * (size_t)y;
@@ -1044,7 +1079,7 @@ surface_to_texture(struct eagl *e, struct image *image)
 	}
 	glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_length);
 	glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
-	glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(row / pixel));
+	glPixelStorei(GL_UNPACK_ROW_LENGTH, pack_tight ? 0 : (GLint)(row / pixel));
 	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 	glTexImage2D(image->to, 0, (GLint)internal_format(image->internal, image->format), image->width, image->height, 0,
 	    image->format, image->type, base);
@@ -1159,7 +1194,10 @@ mirror_to_texture(struct eagl *e, struct image *image)
 	GLint read = 0, draw = 0;
 
 	if (fill < 0) {
-		fill = strstr(hakios_gl_library(), "gfx") != NULL;
+		const char *renderer = (const char *)glGetString(GL_RENDERER);
+
+		fill = strstr(hakios_gl_library(), "gfx") != NULL ||
+		    (renderer != NULL && strstr(renderer, "Panfrost") != NULL);
 	}
 	if (!fill || image->mirror == 0) {
 		return false;
