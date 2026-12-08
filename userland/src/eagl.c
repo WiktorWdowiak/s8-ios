@@ -925,18 +925,26 @@ static bool
 surface_shared(struct eagl *e, struct image *image)
 {
 	IOSurfaceRef surface = image->surface;
+	uint32_t pf = IOSurfaceGetPixelFormat(surface);
+	bool fmt_ok = (image->format == GL_BGRA && image->type == GL_UNSIGNED_BYTE &&
+	    (pf == 0x42475241u /* BGRA */ || (pf == 0 && IOSurfaceGetBytesPerElement(surface) == 4))) ||
+	    (image->format == GL_RGBA && image->type == GL_UNSIGNED_BYTE && pf == 0x52474241u /* RGBA */) ||
+	    (image->format == GL_RGBA && image->type == 0x140bu /* GL_HALF_FLOAT_OES */ && pf == 0x52476841u /* RGhA */) ||
+	    (image->format == 0x1906u /* GL_ALPHA */ && image->type == GL_UNSIGNED_BYTE && pf == 0x41303038u /* A008 */) ||
+	    (image->format == 0x1909u /* GL_LUMINANCE */ && image->type == GL_UNSIGNED_BYTE && pf == 0x4c303038u /* L008 */) ||
+	    (image->format == 0x190au /* GL_LUMINANCE_ALPHA */ && image->type == GL_UNSIGNED_BYTE && pf == 0x4c413038u /* LA08 */);
 
-	if (!share_surfaces || image->invert || image->alpha_first || image->format != GL_BGRA || image->type != GL_UNSIGNED_BYTE ||
+	if (!share_surfaces || image->invert || image->alpha_first || !fmt_ok ||
 	    image->plane != 0 || (size_t)image->width != IOSurfaceGetWidth(surface) ||
 	    (size_t)image->height != IOSurfaceGetHeight(surface) ||
 	    !hakios_gl_surface_texture(e->gl, IOSurfaceGetID(surface))) {
 		/* why a surface is copied rather than its memory used: the first ones of a run, for the copies to be made fewer */
 		if (e->refused < 40) {
 			say("hakios-gl: surface %u ('%.4s' %zu x %zu) copied, not shared: %s%s%s%s%s%s\n", IOSurfaceGetID(surface),
-			    (const char *)&(uint32_t){ OSSwapInt32(IOSurfaceGetPixelFormat(surface)) }, IOSurfaceGetWidth(surface),
+			    (const char *)&(uint32_t){ OSSwapInt32(pf) }, IOSurfaceGetWidth(surface),
 			    IOSurfaceGetHeight(surface), !share_surfaces ? "sharing off; " : "", image->invert ? "turned over; " : "",
 			    image->alpha_first ? "alpha first; " : "",
-			    image->format != GL_BGRA || image->type != GL_UNSIGNED_BYTE ? "not BGRA bytes; " : "",
+			    !fmt_ok ? "format unsupported; " : "",
 			    image->plane != 0 ? "a plane; " : "",
 			    (size_t)image->width != IOSurfaceGetWidth(surface) || (size_t)image->height != IOSurfaceGetHeight(surface) ?
 			    "a part of it; " : "(the library refused)");
@@ -4241,36 +4249,6 @@ static const char vertex_start[] =
     "#define texture2DLod textureLod\n"
     "#line 1\n";
 
-/* Extensions of the first version that are part of 3.00: their line goes, these definitions come instead */
-static const struct {
-	const char *name, *defines;
-} core_in_300[] = {
-	{ "GL_OES_standard_derivatives", "" },
-	{ "GL_EXT_shader_texture_lod",
-	  "#define texture2DLodEXT textureLod\n#define texture2DProjLodEXT textureProjLod\n"
-	  "#define textureCubeLodEXT textureLod\n#define texture2DGradEXT textureGrad\n"
-	  "#define texture2DProjGradEXT textureProjGrad\n#define textureCubeGradEXT textureGrad\n" },
-	{ "GL_EXT_frag_depth", "#define gl_FragDepthEXT gl_FragDepth\n" },
-	{ "GL_EXT_draw_buffers", "" },
-};
-#define CORE_IN_300_DEFINES 400         /* (room for all of their definitions at once) */
-
-/* The entry of core_in_300 the "#extension" line at `line` names, or -1. */
-static int
-core_in_300_of(const char *line)
-{
-	line += strlen("#extension");
-	line += strspn(line, " \t");
-	for (int i = 0; i < (int)(sizeof(core_in_300) / sizeof(core_in_300[0])); i++) {
-		size_t n = strlen(core_in_300[i].name);
-
-		if (strncmp(line, core_in_300[i].name, n) == 0 && strchr(" \t:", line[n]) != NULL) {
-			return i;
-		}
-	}
-	return -1;
-}
-
 static GLuint
 my_glCreateShader(void *context, GLenum type)
 {
@@ -4296,37 +4274,27 @@ my_glShaderSource(void *context, GLuint shader, GLsizei count, const GLchar *con
 	const GLchar *parts[6] = { "#version 300 es\n", fragment ? fragment_start : vertex_start, "", NULL, "",
 		                   full_precision ? all_highp : "" };
 	size_t size = 1;
-	unsigned core_defined = 0;
 	char *text, *line, *head;
 
 	EAGL_ENTER(e, 0x12a0);
 	for (GLsizei i = 0; i < count; i++) {
 		size += lengths != NULL && lengths[i] >= 0 ? (size_t)lengths[i] : strlen(strings[i]);
 	}
-	if ((text = calloc(1, 2 * size + 64 + CORE_IN_300_DEFINES)) == NULL) {
+	if ((text = calloc(1, 2 * size + 64)) == NULL) {
 		glShaderSource(shader, count, strings, lengths);
 		return;
 	}
 	for (GLsizei i = 0; i < count; i++) {
 		strncat(text, strings[i], lengths != NULL && lengths[i] >= 0 ? (size_t)lengths[i] : strlen(strings[i]));
 	}
-	/*
-	 * "#extension" lines must stay ahead of everything that is not the preprocessor's: they move to
-	 * the top (those of core_in_300 become their definitions)
-	 */
+	/* "#extension" lines must stay ahead of everything that is not the preprocessor's: they move to the top */
 	head = text + size;
 	strcpy(head, parts[0]);
 	for (line = text; (line = strstr(line, "#extension")) != NULL; line += 2) {
 		size_t length = strcspn(line, "\n");
-		int core = core_in_300_of(line);
 
-		if (core < 0) {
-			strncat(head, line, length);
-			strcat(head, "\n");
-		} else if (!(core_defined & (1u << core))) {
-			core_defined |= 1u << core;
-			strcat(head, core_in_300[core].defines);
-		}
+		strncat(head, line, length);
+		strcat(head, "\n");
 		line[0] = line[1] = '/';
 	}
 	parts[0] = head;
