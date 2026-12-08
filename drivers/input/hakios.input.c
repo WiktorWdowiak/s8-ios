@@ -328,6 +328,10 @@ hakios_input_init(void)
 	hakios_s6sy761_init();
 	hakios_s6e3ha8_init();
 	hakios_exynos_abox_init();
+	{
+		extern void hakios_max98506_init(void);
+		hakios_max98506_init();
+	}
 	hakios_exynos_mfc_init();
 	hakios_battery_init();
 	hakios_scfb_battery_init();

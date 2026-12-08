@@ -147,7 +147,7 @@ hakios_exynos_spi_power(struct hakios_exynos_spi *bus)
 		while ((rd(bus->cmu, bus->div) & CMU_DIV_BUSY) && mach_absolute_time() < deadline) {
 		}
 	}
-	*(volatile uint32_t *)bus->usi = USI_MODE_SPI;
+	*(volatile uint32_t *)bus->usi = bus->usi_mode ? bus->usi_mode : USI_MODE_SPI;
 	if (bus->pins) {
 		uint32_t con = *(volatile uint32_t *)bus->pins;
 

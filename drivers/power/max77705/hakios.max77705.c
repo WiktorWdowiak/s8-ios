@@ -1141,7 +1141,8 @@ hakios_max77705_init(void)
 		if (SecureDTLookupEntry(NULL, "/arm-io", &node) == kSuccess &&
 		    SecureDTGetProperty(node, "device_type", &prop, &size) == kSuccess && size > 0) {
 			for (unsigned i = 1; i < sizeof(battery_boards) / sizeof(battery_boards[0]); i++) {
-				if (strncmp(prop, battery_boards[i].platform, size) == 0) {
+				size_t plen = strlen(battery_boards[i].platform);
+				if (size >= plen && strncmp(prop, battery_boards[i].platform, plen) == 0) {
 					board = &battery_boards[i];
 					if (strcmp(board->platform, "greatlte") == 0 || strcmp(board->platform, "dreamlte") == 0) {
 						is_greatlte = true;

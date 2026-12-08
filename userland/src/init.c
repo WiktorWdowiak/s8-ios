@@ -1155,6 +1155,13 @@ mount_writable(void)
 		ok = fd >= 0 && chown(markers[i], 272, 272) == 0;
 		close(fd);
 	}
+	if (ok && stat("/dev/hakios-haptic", &st) == 0 && stat("/private/var/db/.hakios-haptic-mg", &st) != 0) {
+		unlink("/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist");
+		fd = open("/private/var/db/.hakios-haptic-mg", O_WRONLY | O_CREAT, 0644);
+		if (fd >= 0) {
+			close(fd);
+		}
+	}
 	gettimeofday(&t1, NULL);
 	printf("  %d directories, %d files, in %ld ms\n", made, files,
 	    (long)(t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_usec - t0.tv_usec) / 1000);

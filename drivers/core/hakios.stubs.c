@@ -228,6 +228,8 @@ void hakios_exynos_mfc_init(void) {}
 #ifndef HAKIOS_EXYNOS_ABOX
 void hakios_exynos_abox_init(void) {}
 void hakios_exynos_abox_quiesce(void) {}
+bool hakios_abox_active(void);
+bool hakios_abox_active(void) { return false; }
 void hakios_abox_set_amp(__unused const struct hakios_abox_amp *amp) {}   /* an amplifiers' driver built without ABOX's */
 void hakios_abox_console(__unused const char *arg) {}   /* the USB console's "abox": nothing to drive */
 bool hakios_abox_headphones(__unused bool on) { return false; }      /* the codec's headphones: no stream to route */
@@ -238,6 +240,12 @@ void hakios_cs47l93_quiesce(void) {}
 #endif
 #ifndef HAKIOS_MAX98512
 void hakios_max98512_quiesce(void) {}
+#endif
+#ifndef HAKIOS_MAX98506
+void hakios_max98506_init(void);
+void hakios_max98506_init(void) {}
+void hakios_max98506_quiesce(void);
+void hakios_max98506_quiesce(void) {}
 #endif
 #ifndef HAKIOS_S6E3HA8
 void hakios_s6e3ha8_init(void) {}
@@ -359,6 +367,8 @@ int hakios_mali_second(__unused uint64_t *busy_ns, __unused uint32_t *jobs, __un
 /* a frame given to the display (MiniIOMobileFramebuffer.cpp present()), for mali_gov_frame: no Mali, no floor */
 void hakios_mali_frame(void);
 void hakios_mali_frame(void) {}
+void hakios_mali_audio_wake(void);
+void hakios_mali_audio_wake(void) {}
 #endif
 
 #ifndef HAKIOS_WIFI

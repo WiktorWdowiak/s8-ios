@@ -1,4 +1,3 @@
-#define HAKIOS_SOC_FIXED
 /*
  * The Galaxy S9's audio codec: a Cirrus Logic CS47L93 (Cirrus's Madera family, with the CS47L92), on SPI. The
  * headphones, the jack and the microphones go through it; the speakers do not (ABOX's UAIF1 drives the two MAX98512s
@@ -88,15 +87,14 @@
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
-#if !__has_include(<vm/vm_kern_xnu.h>)   /* xnu-8796: STARTUP macro */
 #include <kern/startup.h>
-#endif
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <libkern/OSAtomic.h>
 #include <mach/mach_time.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #include <stdarg.h>
 #include <sys/errno.h>
 #include <sys/hakios.audio.h>
@@ -105,11 +103,29 @@
 #include <sys/hakios.exynos_acpm.h>
 #include <sys/hakios.exynos_spi.h>
 #include <sys/systm.h>
-#include <sys/hakios.exynos_soc.h>
-#include <sys/hakios.log.h>
-#include <sys/hakios.xnu.h>
 
-#define STARLTE_SOC_BASE        EXYNOS_SOC_BASE_PA
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern vm_offset_t pe_arm_get_soc_base_phys(void);
+extern kern_return_t thread_terminate(thread_t thread);
+extern void loader_log_line(const char *line);
+extern void delay(int usec);
+
+static int say(const char *format, ...) __printflike(1, 2);
+
+static int
+say(const char *format, ...)
+{
+	char line[400];
+	va_list list;
+
+	va_start(list, format);
+	vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	loader_log_line(line);
+	return printf("%s", line);
+}
+
+#define STARLTE_SOC_BASE        0x10000000UL
 #define STEPS                   6
 
 /* the S2MPS18's PMIC block (HAKIOS_ACPM_PMIC_PMIC) */
@@ -121,7 +137,7 @@
 #define L34_RAMP_US             5000    /* regulator-enable-ramp-delay */
 
 /* PERIC0's GPIO: bank gpg1 (the reset, pin 0) */
-#define GPIO_PERIC0_PA          EXYNOS_GPIO_PERIC0_PA
+#define GPIO_PERIC0_PA          0x10430000UL
 #define GPG1                    0xA0
 #define RESET_PIN               0
 
@@ -134,9 +150,9 @@
 
 static struct hakios_exynos_spi bus = {
 	.name = "cs47l93",
-	.regs_pa = EXYNOS_PERIC0_USI01_SPI_PA,                  /* spi@10470000: USI01 of PERIC0 */
-	.usi_mode_pa = EXYNOS_PERIC0_USI01_MODE_PA,              /* usi@1041100c: its mode word */
-	.cmu_pa = EXYNOS_CMU_PERIC0_PA, .cmu_size = 0x4000,       /* CMU_PERIC0 */
+	.regs_pa = 0x10470000,                  /* spi@10470000: USI01 of PERIC0 */
+	.usi_mode_pa = 0x1041100C,              /* usi@1041100c: its mode word */
+	.cmu_pa = 0x10400000, .cmu_size = 0x4000,       /* CMU_PERIC0 */
 	.gates = { 0x2010, 0x205C, 0x20BC, 0x20C0 }, .ngates = 4,
 	.qch = 0x3028, .div = 0x1808, .mux = 0x0120,
 	.div_ratio = 15, .ipclk_mhz = 400,      /* 400 MHz / 16 = 25 MHz, SCLK 6.25 MHz (the codec takes up to 25) */
@@ -146,6 +162,9 @@ static struct hakios_exynos_spi bus = {
 	.fifo_bytes = 64, .mode = 0, .fb_delay = 1,
 };
 
+static bool is_8895;
+static uint8_t ldo_1v8 = L33CTRL, ldo_1v2 = L34CTRL;
+static uint64_t gpio_peric0_pa = GPIO_PERIC0_PA, pmu_pa = 0x14060000UL;
 static uint32_t steps, step;
 static volatile uint32_t busy;
 static bool powered;                    /* step 2 got the ID right */
@@ -257,7 +276,7 @@ dcvdd_on(void)
 {
 	uint8_t v = 0;
 
-	if (!ldo_read(L34CTRL, &v)) {
+	if (!ldo_read(ldo_1v2, &v)) {
 		return false;
 	}
 	if ((v & LDO_VSEL) != L34_1V2) {
@@ -265,14 +284,14 @@ dcvdd_on(void)
 			say("cs47l93: LDO34 reads %02x: on at another voltage than 1.2 V; left alone\n", v);
 			return false;
 		}
-		if (hakios_acpm_pmic_update(HAKIOS_ACPM_PMIC_PMIC, L34CTRL, L34_1V2, LDO_VSEL) != 0 || !ldo_read(L34CTRL, &v) ||
+		if (hakios_acpm_pmic_update(HAKIOS_ACPM_PMIC_PMIC, ldo_1v2, L34_1V2, LDO_VSEL) != 0 || !ldo_read(ldo_1v2, &v) ||
 		    (v & LDO_VSEL) != L34_1V2) {
 			say("cs47l93: LDO34's voltage could not be set to 1.2 V (reads %02x)\n", v);
 			return false;
 		}
 	}
 	if ((v & LDO_ON) != LDO_ON) {
-		if (hakios_acpm_pmic_update(HAKIOS_ACPM_PMIC_PMIC, L34CTRL, LDO_ON, LDO_ON) != 0 || !ldo_read(L34CTRL, &v) ||
+		if (hakios_acpm_pmic_update(HAKIOS_ACPM_PMIC_PMIC, ldo_1v2, LDO_ON, LDO_ON) != 0 || !ldo_read(ldo_1v2, &v) ||
 		    (v & LDO_ON) != LDO_ON) {
 			say("cs47l93: LDO34 could not be switched on (reads %02x)\n", v);
 			return false;
@@ -292,20 +311,18 @@ step_look(void)
 	if (!hakios_exynos_spi_map(&bus, say)) {
 		return false;
 	}
-	gpio = ml_io_map(GPIO_PERIC0_PA, 0x1000);
+	gpio = ml_io_map(gpio_peric0_pa, 0x1000);
 	if (!gpio) {
 		say("cs47l93: PERIC0's GPIO could not be mapped\n");
 		return false;
 	}
 	say("cs47l93: the reset pin gpg1-0: CON %08x DAT %08x PUD %08x (CON [3:0] 1 output, DAT bit 0 low: in reset)\n",
 	    gpio_rd(GPG1), gpio_rd(GPG1 + 4), gpio_rd(GPG1 + 8));
-#if !__has_include(<vm/vm_kern_xnu.h>)   /* xnu-8796: hakios_acpm_init() is real; 12377 has it as a stub */
 	if (!hakios_acpm_init(say)) {
 		say("cs47l93: no ACPM: the codec's supplies cannot be read\n");
 		return false;
 	}
-#endif
-	if (!ldo_read(L33CTRL, &l33) || !ldo_read(L34CTRL, &l34)) {
+	if (!ldo_read(ldo_1v8, &l33) || !ldo_read(ldo_1v2, &l34)) {
 		return false;
 	}
 	say("cs47l93: LDO33 (1.8 V: AVDD, DBVDD1, CPVDD1) reads %02x (%s); LDO34 (1.2 V: DCVDD, CPVDD2) reads %02x (%s, "
@@ -497,7 +514,7 @@ step_jack(void)
  * clear), THETA, LAMBDA, FBDIV, REFDIV, the gains, HP and PHASEDET, the lock threshold, the fast source; the reference
  * source (CS47L92: CONTROL_1 [15:12]); ENA; LOCKDET; CTRL_UPD; HOLD off; then FLL1_LOCK_STS1 (IRQ1_RAW_STATUS_2 bit 8).
  */
-#define PMU_PA                  EXYNOS_PMU_PA
+#define PMU_PA                  0x14060000UL
 #define PMU_CLKOUT0             0x0A00
 #define SYSTEM_CLOCK_1          0x0101
 #define SAMPLE_RATE_1           0x0102
@@ -606,15 +623,15 @@ step_clocks(void)
 {
 	uint32_t was;
 
-	pmu = ml_io_map(PMU_PA, 0x1000);
+	pmu = ml_io_map(pmu_pa, 0x1000);
 	if (!pmu) {
 		say("cs47l93: 4: the PMU could not be mapped\n");
 		return false;
 	}
 	was = *(volatile uint32_t *)(pmu + PMU_CLKOUT0);
 	*(volatile uint32_t *)(pmu + PMU_CLKOUT0) = (was & ~(0x3Fu << 8 | 1u)) | 1u << 8;
-	say("cs47l93: 4: the PMU's CLKOUT0 (%#lx, MCLK1: the 26 MHz TCXO): %08x -> %08x (SEL [13:8] 1, bit 0 clear: on)\n",
-	    PMU_PA + PMU_CLKOUT0, was, *(volatile uint32_t *)(pmu + PMU_CLKOUT0));
+	say("cs47l93: 4: the PMU's CLKOUT0 (%#llx, MCLK1: the 26 MHz TCXO): %08x -> %08x (SEL [13:8] 1, bit 0 clear: on)\n",
+	    (unsigned long long)(pmu_pa + PMU_CLKOUT0), was, *(volatile uint32_t *)(pmu + PMU_CLKOUT0));
 	delay(1000);
 	if (!fll1_start(MCLK1_HZ, SYSCLK_HZ)) {
 		return false;
@@ -687,7 +704,7 @@ step_mic(void)
 /*
  * AIF1's four pins are the codec's GPIO5-8 (pinctrl-cs47l92.c: the "aif1" group, pins 4-7), GPIOs after a reset (FN 1,
  * pulled down: 0x2001 read on the phone) until given their alternate function (FN 0; the device tree's cs47l93-gpio-
- * defaults: aif1, bias-bus-hold): without that ABOX records zeroes.
+ * defaults: aif1, bias-bus-hold): without that ABOX records zeroes (phone 1, 3 November).
  * AIF1 is the codec's side of UAIF0: I2S, the codec a slave of both clocks (CBS_CFS), 48 kHz, 2 x 16 bits
  * (madera_set_fmt, madera_hw_params: FMT 2 is I2S, the rate from SAMPLE_RATE_1 (AIF1_RATE 0), RX_BCPF the BCLKs a frame,
  * 32; FRAME_CTRL_1/2 WL [13:8] and SLOT_LEN [7:0] 16). What it sends (mixer_paths.xml's route-main-mic): AIF1TX1 and
@@ -1025,25 +1042,48 @@ hakios_cs47l93_console(const char *arg)
 	}
 }
 
-#if __has_include(<vm/vm_kern_xnu.h>)   /* xnu-12377: called from IOKitBSDInit.cpp */
-void
-hakios_cs47l93_init(void)
-#else   /* xnu-8796: STARTUP */
 __startup_func
 static void
 cs47l93_init(void)
-#endif
 {
 	thread_t thread;
 	uint32_t div;
+
+	char plat[16] = "";
 
 	if (!PE_parse_boot_argn("cs47l93", &steps, sizeof(steps)) || steps == 0) {
 		steps = 0;
 		return;
 	}
-	if (pe_arm_get_soc_base_phys() != STARLTE_SOC_BASE) {
+	DTEntry dt_node;
+	void const *dt_prop = NULL;
+	unsigned int dt_size = 0;
+	bool is_8895_dt = (SecureDTLookupEntry(NULL, "/arm-io", &dt_node) == kSuccess &&
+	    SecureDTGetProperty(dt_node, "device_type", &dt_prop, &dt_size) == kSuccess && dt_size >= 8 &&
+	    (strncmp(dt_prop, "greatlte", 8) == 0 || strncmp(dt_prop, "dreamlte", 8) == 0));
+
+	if (is_8895_dt || (PE_parse_boot_arg_str("loader_platform", plat, sizeof(plat)) &&
+	    (strcmp(plat, "greatlte") == 0 || strcmp(plat, "dreamlte") == 0))) {
+		is_8895 = true;
+		ldo_1v8 = 0x5D;                 /* S2MPS17 LDO32 */
+		ldo_1v2 = 0x5E;                 /* S2MPS17 LDO33 */
+		gpio_peric0_pa = 0x104D0000UL;  /* pinctrl@104D0000 (gpe7-0 at +0xA0) */
+		pmu_pa = 0x16480000UL;
+		bus.regs_pa = 0x10460000;       /* spi_3@10460000: USI01 of PERIC0 */
+		bus.usi_mode_pa = 0x10421004;   /* usi_1@10421004 */
+		bus.usi_mode = 4;               /* USI_SPI_SINGLE_MODE */
+		bus.gates[0] = 0x2048;          /* USI01 PCLK */
+		bus.gates[1] = 0x204c;          /* USI01 SCLK */
+		bus.ngates = 2;
+		bus.qch = 0x3024;               /* QCH_CON_USI01_QCH */
+		bus.div = 0;
+		bus.mux = 0x0160;               /* PLL_CON0_MUX_CLKCMU_PERIC0_USI01_USER */
+		bus.div_ratio = 255;
+		bus.ipclk_mhz = 26;             /* OSCCLK 26 MHz -> SCLK 6.5 MHz */
+		bus.pins_pa = 0x104D0020UL;     /* gpd1-4..7 (CON +0x20, PUD +0x28) */
+	} else if (pe_arm_get_soc_base_phys() != STARLTE_SOC_BASE) {
 		steps = 0;
-		return;                 /* not the Exynos 9810's */
+		return;                 /* not the Exynos 9810's or 8895's */
 	}
 	if (PE_parse_boot_argn("cs47l93_div", &div, sizeof(div)) && (div <= 15 || div == 255)) {
 		bus.div_ratio = div;
@@ -1065,6 +1105,4 @@ cs47l93_init(void)
 		busy = 0;
 	}
 }
-#if !__has_include(<vm/vm_kern_xnu.h>)   /* xnu-8796 only */
 STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, cs47l93_init);
-#endif

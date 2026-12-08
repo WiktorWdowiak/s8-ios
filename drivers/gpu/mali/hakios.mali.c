@@ -2422,3 +2422,5 @@ hakios_mali_init(void)
 }
 
 void hakios_mali_display(__unused bool asleep) {}
+void hakios_mali_audio_wake(void);
+void hakios_mali_audio_wake(void) {}

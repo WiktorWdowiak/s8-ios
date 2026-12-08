@@ -1,45 +1,41 @@
-#define HAKIOS_SOC_FIXED
 /*
- * ABOX, the audio block of the Exynos 9810 in the Galaxy S9 (starlte), driven from the AP with ABOX's own CPU off
- * ("bypass"; no firmware). The speaker path is:
+ * The Galaxy S9's speakers (starlte, Exynos 9810), the SoC's side: ABOX, Samsung's audio block, driven from the AP with
+ * its own CPU off ("bypass", no firmware). What iOS plays goes memory -> RDMA0 -> SPUS (ABOX's stream bus, chain 0, no
+ * ASRC) -> SIFS1 (not the mixer, SIFS0: see abox_route) -> UAIF1, an I2S master, -> the two MAX98512 amplifiers. The amplifiers' I2C is another
+ * driver's, reached only through the hook of sys/hakios.exynos_abox.h, which also has UAIF1's format and every register
+ * fact used here (FACT or INFERRED, with the file it comes from). Only with boot-arg abox=N on this phone (the SoC's
+ * registers at 0x10000000); every address below is the S9's.
  *
- *   RDMA0 (memory) -> SPUS chain 0, no ASRC -> SIFS1 -> UAIF1 (I2S master) -> two MAX98512 amplifiers
- *
- * abox_route=0 ends the path at the mixer, SIFS0, instead. The amplifiers' I2C belongs to their own driver and is
- * reached only through the hook in sys/hakios.exynos_abox.h, which also has UAIF1's format and the register facts
- * used here, each marked FACT or INFERRED with its source. Enabled by the boot-arg abox=N. Addresses are the S9's;
- * the SoC's registers are at 0x10000000.
- *
- * Steps. abox=N runs the first N of eight steps and stops; 0 or no argument leaves ABOX alone. Each step says what it
- * will touch before doing so, and every register write is read back and reported. A step that does not find what it
- * needs ends the sequence. With N below 8 everything is put back at the end: the stream stopped, the pins idle, the
- * AUD domain off again if this driver turned it on.
- *
- *   1  look     PMU AUD domain, pad retention, ABOX CPU power, ACPM's AUD DVFS rate. Writes nothing and reads nothing
- *               of the AUD block itself (it may be unpowered).
- *   2  power    AUD domain on (PMU 0x14064000 [3:0] = 0xF, then 0x14064004 [3:0] == 0xF) unless already on; DTZPC
- *               restore, SMC 0x82000410 (1, 0x17C10204); ABOX IP_INDEX must read "ABOX"; ABOX CPU kept off.
- *   3  clocks   SYSREG MISC_CON = 1; CMU_AUD dividers (ACLK 589.824 MHz, APB 196.608, AUDIF 73.728, UAIF1 BCLK 1.536)
- *               and UAIF1's mux; PLL_AUD at 1179.648 MHz (M 45 P 1 S 0 K 24319), until stable; Q-channels asked on
- *               for ABOX's "cpu" clock (abox_enable() turns it on before any firmware exists), UAIF1's BCLK and the
- *               SysMMU, if the hardware does not gate them itself.
- *   4  pins     GPB1[0..3] to UAIF1 (function 2, pull 1); then pad retention released (PMU 0x4170 bit 28, 0x1424 bit 0).
- *   5  UAIF1    master, I2S, 2 x 16 bits (CTRL0 0x01000014, CTRL1 0x0984F000). On for 50 ms with nothing routed to it:
- *               its status, and whether BCLK and LRCLK toggle at the pins (GPB1 DAT sampled).
- *   6  route    SPUS chain 0: RDMA0 in, no ASRC, out to SIFS1 (SPUS_CTRL0 [3:0] = 0, SPUS_CTRL1 [18:16] = 0); UAIF1 from
- *               SIFS1 (ROUTE_CTRL0 [7:4] = 2), or from the mixer SIFS0 with abox_route=0. SPUS's sample banks are read,
- *               and RDMA0 is given 512 bytes if it has none (SBANK_RDMA0 SIZE, 0x17C50220).
- *   7  stream   ABOX's SysMMU set to pass addresses through (the boot leaves it translating); SYSPOWER_CTRL 1 and the
- *               ACLK and BCLK_UAIF1 Q-channels held on; a ring of 8 periods of 512 frames below 4 GB (in abox_rmem,
- *               as the kernel's RAM is above it); RDMA0 programmed (BURST_LEN 8 if it reads 0); UAIF1 on, then RDMA0
- *               on (Samsung's order); amplifiers started; a 1 kHz tone at -20 dBFS on both channels for abox_secs,
- *               through the speakers' guard; RDMA0's STATUS read every millisecond at first and every second after;
- *               then amplifiers stopped, RDMA0 off, UAIF1 off.
- *   8  sink     the same stream, kept running. /dev/hakios-audio's frames (sys/hakios.audio.h) go into a ring; a thread
- *               here feeds each period RDMA0 has finished through the guard (silence when there is nothing), at the
- *               volume iOS sets, taken off digitally before the guard as the POCO's amplifiers take it off in their own
- *               volume. Amplifiers start when iOS plays and stop after 3 s of silence or while iOS mutes. With
- *               abox_mic=1 the microphone is served too, and with cs47l93_hp=1 the headphones (their sections below).
+ * THE STEPS. abox=N makes the first N of eight and stops; 0 or none leaves ABOX alone. Each step says what it will touch
+ * before it does, and every write to a register of the SoC is said with what it reads back. A step that does not find
+ * what it needs ends the sequence; with N under 8 everything is put back at the end (the stream stopped, the pins idle,
+ * the domain off again if this driver switched it on).
+ *   1  look     the PMU's AUD domain, its pads' retention, ABOX's CPU power; ACPM's AUD DVFS rate. Nothing written, and
+ *               nothing of the AUD block read (it may have no power)
+ *   2  power    the AUD domain on (PMU 0x14064000 [3:0] = 0xF, then 0x14064004 [3:0] == 0xF) unless it is; the DTZPC
+ *               restore, SMC 0x82000410 (1, 0x17C10204); ABOX's IP_INDEX must read "ABOX"; ABOX's CPU kept off (bypass)
+ *   3  clocks   SYSREG MISC_CON = 1; CMU_AUD's dividers (ACLK 589.824 MHz, its APB 196.608, AUDIF 73.728, UAIF1's BCLK
+ *               1.536) and UAIF1's mux, then PLL_AUD at 1179.648 MHz (M 45 P 1 S 0 K 24319), stable; the Q-channels of
+ *               ABOX's "cpu" clock (abox_enable() turns it on before any firmware is there), UAIF1's BCLK and the
+ *               SysMMU asked on if the hardware does not gate them itself
+ *   4  pins     gpb1-0..3 to UAIF1 (function 2, pull 1), then the pads' retention released (PMU 0x4170 bit 28, 0x1424 bit 0)
+ *   5  UAIF1    master, I2S, 2 x 16 bits (CTRL0 0x01000014, CTRL1 0x0984F000); then on for 50 ms with nothing routed to
+ *               it: its status, and whether BCLK and LRCLK toggle at the pins (gpb1's DAT sampled)
+ *   6  route    SPUS chain 0: RDMA0 in, no ASRC, out to SIFS1 (SPUS_CTRL0 [3:0] = 0, SPUS_CTRL1 [18:16] = 0); UAIF1
+ *               from SIFS1 (ROUTE_CTRL0 [7:4] = 2) (with abox_route=0 the mixer, SIFS0, instead); SPUS's sample banks
+ *               read, and RDMA0's given 512 bytes if it has none (SBANK_RDMA0 SIZE, 0x17C50220)
+ *   7  stream   ABOX's SysMMU switched to pass addresses through (the boot leaves it translating); SYSPOWER_CTRL 1 and
+ *               the ACLK and BCLK_UAIF1 Q-channels held on; a ring of 8 periods of 512 frames below 4 GB (in abox_rmem,
+ *               the kernel's RAM being above it); RDMA0
+ *               programmed (its burst length 8 if it reads 0); UAIF1 on, then RDMA0 on (Samsung's order); the amplifiers started; a tone (1 kHz, -20 dBFS,
+ *               both channels) for abox_secs, through the speakers' guard; RDMA0's status every millisecond at first
+ *               and every second after; then the amplifiers stopped, RDMA0 off, UAIF1 off
+ *   8  sink     the same stream, kept running for good (and, with abox_mic=1, the microphone for iOS; with the codec's
+ *               cs47l93_hp=1, the headphones: their sections below): /dev/hakios-audio's sink (sys/hakios.audio.h) into a ring, a
+ *               thread of ours from there through the guard into each period RDMA0 has finished (silence when there is
+ *               nothing), at the volume iOS sets (its "below", taken off digitally before the guard, as the POCO's
+ *               amplifiers take it off in their own volume); the amplifiers started when iOS plays and stopped after
+ *               3 s of silence or while it is muted
  *
  * Boot-args:
  *   abox=N             the first N of ABOX's eight steps (1 only looks, 7 plays a tone, 8 serves iOS); 0 or none: left alone
@@ -49,14 +45,12 @@
  *   abox_route=0       UAIF1 from SIFS0, the mixer (SPUS_CTRL0 OUT 1, MIXP_FORMAT, ROUTE_CTRL0 [7:4] = 1), instead of SIFS1
  *                      (SPUS OUT0 straight, SPUS_CTRL1 [18:16] = 0, ROUTE_CTRL0 [7:4] = 2). On the phone the mixer's way
  *                      stalls: RDMA0 reads 32 bytes and no more (the mixer's sample bank reads 0; calliope would set it up),
- *                      where SIFS1's runs at 192000 bytes a second; 1, SIFS1, is the default
+ *                      where SIFS1's runs at 192000 bytes a second (3 November); 1, SIFS1, is the default
  *   abox_rdma_ctrl0=V  bits of RDMA0's CTRL0 besides ENABLE, to try a format there (none: as it reads after reset)
  *   abox_rdma_ctrl1=V  RDMA0's CTRL1 (none: as it reads after reset)
  *   abox_vol=V         RDMA0's VOL_FACTOR [23:0] (none: 0x800000 if it reads 0, else left)
  *   abox_bclk_on=1     ABOX never gates UAIF1's BCLK (QCHANNEL_DISABLE bit 3), as Samsung does for UAIF0 while it plays
  *   abox_gain=N        eighths of a dB of gain before the speakers' guard, 0 to 96 (0)
- *   abox_hpf=N         the guard's high-pass corner: 200 (the default), 150 or 120 Hz; lower lets more of the bass through
- *   abox_bass=N        a low shelf at 250 Hz, +N dB (0 to 6; 0): the speakers' weakest range lifted, inside the guard's limits
  *   abox_dvfs=KHZ      ACPM's AUD DVFS domain (index 9) set to this before step 3 (none: left as found, only read)
  *   abox_sbank=BYTES   RDMA0's sample bank in SPUS (step 6), a multiple of 16 up to 16368 (512, set only when it reads 0;
  *                      given, it is set whatever it reads; 0: left as read)
@@ -68,87 +62,92 @@
  *   abox_mic=1         with abox=8: /dev/hakios-mic, the codec's main microphone for iOS, recorded through UAIF0 and WDMA1
  *                      whenever iOS listens (its section below; the codec made ready by cs47l93=6); 0 or none: no device
  *
- * USB console (hakios.dwc3.c, usb_gadget=5): "abox" prints the state of the path and the amplifiers' status registers.
- * "abox tone S" runs steps 1-7 again while the phone runs, with whatever "abox set" changed. "abox rec S" records S
- * seconds of the codec's microphone through UAIF0 and WDMA1 (the codec is set up first by "codec mic",
- * hakios.cs47l93.c). "abox r/w BLOCK OFF" reads and writes registers. See hakios_abox_console().
+ * THE USB CONSOLE. "abox" on hakios.dwc3.c's console (usb_gadget=5) says the state of the path and the amplifiers' own
+ * status registers, and "abox tone S" makes steps 1-7 again while the phone runs, with what "abox set" changed: a
+ * run on the phone without a new image for every guess. "abox rec S" records S seconds of the codec's microphone
+ * through UAIF0 and WDMA1 (the capture section below; the codec set up first by "codec mic", hakios.cs47l93.c).
+ * "abox r/w BLOCK OFF" reads and writes registers. See
+ * hakios_abox_console() below.
  *
- * Sources. The S9 kernel (github.com/ExyHyperBrick/android_kernel_samsung_exynos9810, lineage-24.0, GPL-2.0), read for
- * facts and not copied. Where each part of this file comes from:
+ * WHERE IT COMES FROM. The S9 kernel (github.com/ExyHyperBrick/android_kernel_samsung_exynos9810, lineage-24.0), GPL-2.0,
+ * read for facts and not copied; which part of this file does the work of what there:
  *   step 2   cal-if/exynos9810/flexpmu_cal_local_exynos9810.h (aud_on), cal-if/pmucal_local.c pmucal_local_enable(),
  *            exynos-el3_mon.c exynos_pd_tz_restore(), linux/smc.h; the device tree's pd-aud (cal_id 0xB1380000: index 0,
  *            no PMIC write in cal-if.c cal_pd_control(), unlike the G3D's); abox.c abox_cpu_enable()/abox_cpu_power()
- *   step 3   abox.c abox_enable() and abox_register_bclk_usage() (PLL 48 kHz family, AUDIF for uaif_max_div 512);
- *            abox_if.c abox_if_startup() and abox_uaif_hw_params() (BCLK = rate x channels x width); cal-if/ra.c
- *            ra_set_pll(), ra_pll_set_pmsk(), ra_set_div_rate(), ra_req_enable_qch(); pll_spec.c and exynos9810/
- *            cmucal-*.c (registers, PLL table, BLK_AUD dividers); clk-exynos9810.c (which clock each device tree name is)
+ *   step 3   abox.c abox_enable() (MISC_CON, the clocks) and abox_register_bclk_usage() (PLL 48 kHz family, AUDIF for
+ *            uaif_max_div 512); abox_if.c abox_if_startup() and abox_uaif_hw_params() (BCLK = rate x channels x width);
+ *            cal-if/ra.c ra_set_pll()/ra_pll_set_pmsk()/ra_set_div_rate()/ra_req_enable_qch(), pll_spec.c, and
+ *            exynos9810/cmucal-*.c (the registers, the PLL table, BLK_AUD's dividers); clk-exynos9810.c (which clock
+ *            each of the device tree's "pll", "cpu", "audif", "bus", "bclk", "bclk_gate" is)
  *   step 4   the device tree's aud-i2s1-bus/-idle; pinctrl-exynos.c (exynos9810 bank layout); abox.c abox_pad_retention()
  *   step 5   abox_if.c abox_uaif_set_fmt(), abox_uaif_hw_params(), abox_uaif_trigger(), abox_uaif_shutdown();
  *            exynos9810_madera.c (UAIF1's dai_fmt); abox.c probe (the SIFs' 48000/S16/2 defaults)
- *   step 6   abox.c: DAPM muxes (spus_in/asrc/out, uaif1_spk, sifs1), abox_flush_mixp(), abox_sif_format_put_ipc()
- *            (SPUS_CTRL1's MIXP_FORMAT, written by the AP), abox_try_to_asrc_off() (ASRC off when rates and widths match)
+ *   step 6   abox.c: the DAPM muxes (spus_in/asrc/out, uaif1_spk, sifs1) and abox_flush_mixp(), abox_sif_format_put_ipc()
+ *            (SPUS_CTRL1's MIXP_FORMAT, written by the AP), abox_try_to_asrc_off() (ASRC off when the rates and widths match)
  *   step 7   abox_rdma.c (hw_params, prepare, trigger, pointer, hw_free and its 40 ms disable barrier, the UAIF FIFO's
  *            0.6-1.2 ms); soc-pcm.c and the RDMA links' SND_SOC_DPCM_TRIGGER_POST_PRE (start: UAIF first, stop: RDMA
- *            first); drivers/iommu/exynos-iommu*.h (SysMMU CTRL values); include/sound/samsung/abox_ipc.h
- *   steps 6-7, sample bank and burst length: the Galaxy S10 kernel (github.com/ivanmeler/android_kernel_samsung_beyondlte,
- *            GPL-2.0, read for facts): abox_soc.h, abox_cmpnt_v20.c abox_cmpnt_adjust_sbank(), abox_rdma.c hw_params,
- *            Kconfig (ABOX version 0x10100 for the 9810)
+ *            first); drivers/iommu/exynos-iommu*.h (the SysMMU's CTRL values); include/sound/samsung/abox_ipc.h
+ *   steps 6-7, the sample bank and the burst length: the Galaxy S10's kernel (github.com/ivanmeler/
+ *            android_kernel_samsung_beyondlte, GPL-2.0, read for facts): abox_soc.h, abox_cmpnt_v20.c
+ *            abox_cmpnt_adjust_sbank(), abox_rdma.c hw_params, Kconfig (ABOX version 0x10100 for the 9810)
  *
- * Without the firmware, Android plays nothing. abox_enable() switches the clocks on, restores the registers the AP owns
- * (regcache_sync: SYSTEM_CONFIG0, REMAP, DYN_CLOCK_OFF, QCHANNEL_DISABLE, ROUTE_CTRL0-2, SPUS_CTRL0-3, the SIFS counts,
- * SPUM_CTRL0-3, UAIFn CTRL0/1, DSIF, RDMA3's VOL_FACTOR) and sets the pins. abox_download_firmware() then returns
- * -EAGAIN while calliope_sram.bin and calliope_dram.bin are not loaded, and abox_enable() returns before
- * abox_cpu_power()/abox_cpu_enable(), leaving calliope_state CALLIOPE_DISABLED. Every message a stream sends
- * (PCM_SET_BUFFER, PCM_PLTDAI_HW_PARAMS, _PREPARE, _TRIGGER, the mixer's format) then goes through abox_process_ipc(),
- * where abox_can_calliope_ipc() reports "Invalid calliope state" and drops it. abox_uaif_set_fmt, _hw_params and _trigger
- * still write UAIF1 directly, and the DAPM muxes still write SPUS_CTRL0/1 and ROUTE_CTRL0, so UAIF1 would clock out
- * whatever SIFS0 holds. But nothing writes RDMA0's BUF_*, STR_POINT or CTRL0, and abox_rdma_pointer() reads STATUS with
- * PROGRESS 0 and returns 0, so the stream stalls. Android therefore never runs RDMA without calliope. What the source
- * does say:
+ * WITH THE FIRMWARE OFF, WHAT ANDROID DOES. Nothing that plays. abox_enable() switches the clocks on, puts back the
+ * registers the AP owns (regcache_sync of the regmap: SYSTEM_CONFIG0, REMAP, DYN_CLOCK_OFF, QCHANNEL_DISABLE,
+ * ROUTE_CTRL0-2, SPUS_CTRL0-3, the SIFS counts, SPUM_CTRL0-3, UAIFn CTRL0/1, DSIF, RDMA3's VOL_FACTOR) and sets the pins,
+ * then abox_download_firmware() returns -EAGAIN while calliope_sram.bin/calliope_dram.bin are not loaded, and
+ * abox_enable() returns before abox_cpu_power()/abox_cpu_enable(): calliope_state stays CALLIOPE_DISABLED. Every message
+ * a stream sends (PCM_SET_BUFFER, PCM_PLTDAI_HW_PARAMS, _PREPARE, _TRIGGER, the mixer's format) then goes through
+ * abox_process_ipc(), where abox_can_calliope_ipc() says "Invalid calliope state" and drops it. abox_uaif_set_fmt,
+ * _hw_params and _trigger still write UAIF1 directly (snd_soc_component_update_bits on the regmap), and the DAPM muxes
+ * still write SPUS_CTRL0/1 and ROUTE_CTRL0, so UAIF1 would clock out whatever SIFS0 holds; but nothing ever writes
+ * RDMA0's BUF_*, STR_POINT or CTRL0, and abox_rdma_pointer() reads STATUS with PROGRESS 0 and says 0: the stream stalls.
+ * So Android never runs RDMA without calliope, and its source cannot say whether RDMA0 runs that way; what it does say:
  *   - RDMA0's registers are plain registers on the AP's bus: the AP reads STATUS (abox_rdma_pointer) and CTRL0
- *     (abox_rdma_disable_barrier) directly, and writes RDMA3's VOL_FACTOR (0x1318) through the same regmap.
- *   - What calliope gives RDMA0: its BUF_*, STR_POINT and CTRL0/1, SPUS's sample bank (reset 0), the buffer as an IOVA
- *     (0x91000000, SysMMU on) and ABOX's GIC for its interrupts. Bypass gives the first two from the AP, a physical
- *     address with the SysMMU off for the third, and polling instead of the fourth.
+ *     (abox_rdma_disable_barrier) directly, and writes RDMA3's VOL_FACTOR (0x1318) through the same regmap
+ *   - what RDMA0 needs that calliope gives it: its BUF_*, STR_POINT and CTRL0/1, SPUS's sample bank (reset 0), the
+ *     buffer as an IOVA (0x91000000, SysMMU on) and ABOX's GIC for its interrupts. Bypass gives the first two from the
+ *     AP, a physical address with the SysMMU off for the third, and polls instead of the fourth
  *   - calliope's other duties for a plain stream (the mixer's rate, the ASRC, the DSM speaker protection) are either
- *     off here (the ASRC: try-to-asrc-off holds at 48 kHz 16-bit) or replaced (the guard for DSM).
+ *     off here (the ASRC: try-to-asrc-off holds at 48 kHz 16-bit) or replaced (the guard for DSM)
  *
- * Inferred, not read. Samsung's ABOX firmware programs RDMA0; the kernel only names its registers.
+ * WHAT IS INFERRED, NOT READ. Samsung's ABOX firmware programs RDMA0; the kernel only names its registers.
  *   - RDMA0: BUF_STR = the ring's first byte, BUF_END = one past its last, BUF_OFFSET = a period's bytes, STR_POINT =
- *     BUF_STR, VOL_FACTOR 0x800000 as unity (Q1.23; any reading of 0x800000 is at most unity). Basis: the registers'
- *     names; PCM_SET_BUFFER gives the firmware an address, a period's bytes and a count; STATUS's period offset plus
- *     count within the period (abox_rdma_pointer) says the hardware keeps periods itself.
- *   - The format (16-bit stereo) is in no named field. CTRL0's other bits and CTRL1 are left as they read after reset
- *     unless abox_rdma_ctrl0/1 say otherwise. The bytes RDMA0 reads per second are measured and reported: 192000 is
- *     48 kHz 16-bit stereo; 96000 would mean mono or 8-bit, 384000 32-bit or 4 channels.
- *   - The ring sits at the start of 256 KB of zeroes (all that STATUS's 13-bit offset can point into, twice), so a
- *     different meaning of BUF_END reads silence rather than someone else's memory. A position outside the ring stops
- *     the stream.
- *   - The SIFS0 mixer's rate is sent to the firmware (SET_MIXER_SAMPLE_RATE) and no register holds it; it is taken to
- *     follow the UAIF that pulls from it (48 kHz). RDMA0, the mixer and UAIF1 are all 48 kHz 16-bit stereo, so Samsung's
+ *     BUF_STR, VOL_FACTOR 0x800000 as unity (Q1.23; any reading of 0x800000 is at most unity). Why: the registers' names,
+ *     and that PCM_SET_BUFFER gives the firmware exactly an address, a period's bytes and a count; STATUS's period
+ *     offset plus count in the period (abox_rdma_pointer) says the hardware keeps periods itself. The format (16-bit,
+ *     stereo) is in no named field: CTRL0's other bits and CTRL1 are left as they read after reset unless abox_rdma_ctrl0/1
+ *     say otherwise, and the bytes RDMA0 reads per second are measured and said (192000 is 48 kHz 16-bit stereo; 96000
+ *     would say mono or 8-bit, 384000 32-bit or 4 channels). The ring sits at the start of 256 KB of zeroes (all that
+ *     STATUS's 13-bit offset can point into, twice), so a different meaning of BUF_END reads silence, not memory of
+ *     someone else's; a position outside the ring stops the stream.
+ *   - The SIFS0 mixer's rate is told to the firmware (SET_MIXER_SAMPLE_RATE) and no register holds it: taken to follow
+ *     the UAIF that pulls from it (48 kHz). RDMA0, the mixer and UAIF1 are all 48 kHz 16-bit stereo, so Samsung's own
  *     rule (abox_try_to_asrc_off) leaves the ASRC off.
- *   - The SysMMU passes addresses through when CTRL's bit 2 is clear (set in Linux's CTRL_ENABLE 0x5 and CTRL_BLOCK 0x7,
- *     clear in CTRL_DISABLE 0 and CTRL_BLOCK_DISABLE 3). This is checked before RDMA0 is given an address, and a set bit
- *     refuses the stream. When only bit 1 (blocked) is set, CTRL_DISABLE (0) is written. The ring is below 4 GB (RDMA's
- *     address registers are 32 bits) and its physical address is what RDMA0 is given.
+ *   - The SysMMU passes addresses through when CTRL's bit 2 (on in Linux's CTRL_ENABLE 0x5 and CTRL_BLOCK 0x7, off in
+ *     CTRL_DISABLE 0 and CTRL_BLOCK_DISABLE 3) is clear: checked before RDMA0 is given an address, and refused when set;
+ *     when only bit 1 (blocked) is set, CTRL_DISABLE (0) is written. The ring is below 4 GB (RDMA's address registers are
+ *     32 bits) and its physical address is what RDMA0 is given.
  *   - The DMA does not snoop the processors' caches: every period is cleaned to memory after it is written.
- *   - The DTZPC restore returns 0 on success, as hakios.mali.c assumes for the G3D's.
+ *   - The DTZPC restore returns 0 when it succeeds (as hakios.mali.c assumes for the G3D's).
+ * What a firmware mode would settle: run calliope once (abox_fw=1, a mode to add) and read RDMA0's registers back after
+ * its PCM_PLTDAI_TRIGGER: CTRL0/CTRL1's format bits, what BUF_END and BUF_OFFSET hold, VOL_FACTOR's unity. Note that the
+ * firmware sees memory through the SysMMU at IOVAs (its DRAM image at 0x80000000, RDMA buffers at 0x91000000 + 1 MB x n,
+ * abox.h): that mode needs ABOX's SysMMU given page tables, where bypass needs it off. Steps 1-6 are the firmware mode's
+ * too (abox_enable() does the same power, clocks, pins and UAIF/route writes around booting the CPU), and step 7 calls
+ * RDMA0 only through `struct abox_dma` below, which that mode would give through IPC instead.
  *
- * A firmware mode (abox_fw=1, a mode to add) would settle the inferred points: read RDMA0's registers back after
- * PCM_PLTDAI_TRIGGER, checking CTRL0/CTRL1's format bits, what BUF_END and BUF_OFFSET hold, and VOL_FACTOR's unity.
- * The firmware sees memory through the SysMMU at IOVAs (DRAM image at 0x80000000, RDMA buffers at 0x91000000 + 1 MB x n;
- * abox.h), so that mode needs ABOX's SysMMU given page tables where bypass needs it off. Steps 1-6 are the same in that
- * mode (abox_enable() does the same power, clocks, pins and UAIF/route writes around booting the CPU). Step 7 calls RDMA0
- * only through `struct abox_dma` below, which that mode would provide through IPC.
+ * WHAT IS NOT DONE. No PMIC is written (the AUD domain's power-on has no PMIC step in the CAL); ACPM is only read unless
+ * abox_dvfs= asks. ABOX's GIC, its CPU and its SRAM are not touched; of the WDMAs only WDMA1, by "abox rec". No interrupt is used: RDMA0's status is
+ * polled from a thread of ours every 2 ms. The amplifiers are not touched except through their driver's hook.
  *
- * Not done. No PMIC is written (the AUD domain's power-on has no PMIC step in the CAL). ACPM is only read unless
- * abox_dvfs= is given. ABOX's GIC, CPU and SRAM are not touched; of the WDMAs only WDMA1 is used, by "abox rec". No
- * interrupt is used: RDMA0's status is polled from a thread of ours every 2 ms. The amplifiers are touched only through
- * their driver's hook.
+ * THE SPEAKERS' GUARD (drivers/audio/hakios.guard.c) applies: on Android the S9's speakers are protected by Maxim's DSM
+ * running on ABOX's CPU (the device tree's dsm.bin), which does not run here. Every period, silence too, goes through
+ * it, reckoned with the amplifiers at Android's loudest (attenuation 0, the most careful), after abox_gain.
  *
- * The speakers' guard (drivers/audio/hakios.guard.c) applies. On Android the S9's speakers are protected by Maxim's DSM
- * running on ABOX's CPU (the device tree's dsm.bin), which does not run here. Every period, silence included, goes
- * through the guard, sized for the amplifiers at Android's loudest (attenuation 0, the most careful), after abox_gain.
+ * Status (3 November, phone 2 of the S9s): steps 1-6 run as written (the AUD domain was on, ABOX answers, PLL_AUD locks,
+ * UAIF1's LRCLK toggles at gpb1-1 at 48 kHz); step 7 then refused the SysMMU the boot leaves on (CTRL 0x4), and the
+ * kernel's own RAM is all above 4 GB. Hence abox_mmu_off, abox_rmem for the ring, and calliope's RDMA fields. AUDIO.md
+ * in the starlte repository has each run.
  */
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -158,24 +157,77 @@
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #include <stdarg.h>
 #include <sys/errno.h>
 #include <sys/hakios.audio.h>
 #include <sys/hakios.exynos_abox.h>
 #include <sys/hakios.exynos_acpm.h>
 #include <sys/systm.h>
+
+extern void hakios_keep(const char *format, ...) __printflike(1, 2);
 #include <vm/vm_kern.h>
-#if __has_include(<vm/vm_kern_xnu.h>)   /* xnu-12377 (ios-27): IOKit DMA allocator, below-4-GB check */
-#include <sys/hakios.exynos9810_mem.h>
-#endif
-#include <sys/hakios.exynos_soc.h>
-#include <sys/hakios.log.h>
-#include <sys/hakios.xnu.h>
+
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 #ifndef VM_WIMG_WCOMB
 #define VM_WIMG_WCOMB           0x6     /* osfmk/arm/memory_types.h (not reachable from bsd/dev): Normal, uncached */
 #endif
+extern vm_offset_t pe_arm_get_soc_base_phys(void);
+extern uint64_t kvtophys(vm_offset_t va);                               /* pmap_paddr_t */
+extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);       /* osfmk/arm64/caches_asm.s */
+extern kern_return_t thread_terminate(thread_t thread);
+extern int thread_block(void *continuation);
+extern wait_result_t assert_wait_deadline(event_t event, wait_interrupt_t interruptible, uint64_t deadline);
+extern kern_return_t thread_wakeup_prim(event_t event, boolean_t one_thread, wait_result_t result);
+extern bool hakios_panel_asleep(void);
+extern void hakios_mali_audio_wake(void);
+bool hakios_abox_active(void);
+extern void loader_log_line(const char *line);
 
-#define STARLTE_SOC_BASE        EXYNOS_SOC_BASE_PA
+static int abox_sink_event;
+static volatile bool abox_active_flag;
+
+bool
+hakios_abox_active(void)
+{
+	return __atomic_load_n(&abox_active_flag, __ATOMIC_ACQUIRE);
+}
+
+static int say(const char *format, ...) __printflike(1, 2);
+
+static uint32_t step;
+static char abox_diag[4096];
+static size_t abox_diag_len;
+
+static int
+say(const char *format, ...)
+{
+	char line[400];
+	va_list list;
+	int n;
+
+	va_start(list, format);
+	n = vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	if (n > 0 && step >= 2 && step <= 7 &&
+	    ((step == 2 && (strnstr(line, "0x0038", sizeof(line)) || strnstr(line, "SYSREG ", sizeof(line)))) ||
+	     (step == 3 && (strnstr(line, "8895 gates", sizeof(line)) || strnstr(line, "DRCG_EN", sizeof(line)) || strnstr(line, "0x1014", sizeof(line)) || strnstr(line, "0x1838", sizeof(line)))) ||
+	     (step == 4 && (strnstr(line, "GPIO test", sizeof(line)))) ||
+	     (step == 5 && (strnstr(line, "gph", sizeof(line)))) ||
+	     (step == 7 && (strnstr(line, "RDMA0 STATUS", sizeof(line)) || strnstr(line, "bytes a second", sizeof(line)) || strnstr(line, "gph", sizeof(line)) || strnstr(line, "UAIF4", sizeof(line)) || strnstr(line, "max98506:", sizeof(line)))))) {
+		size_t add = (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1;
+		if (abox_diag_len + add < sizeof(abox_diag)) {
+			memcpy(abox_diag + abox_diag_len, line, add);
+			abox_diag_len += add;
+			abox_diag[abox_diag_len] = 0;
+		}
+	}
+	loader_log_line(line);
+	return printf("%s", line);
+}
+
+#define STARLTE_SOC_BASE        0x10000000UL
 #define STEPS                   8
 #define ACPM_DVFS_AUD           9u              /* ACPM_DVFS_AUD 0x0B040009 (dt-bindings/clock/exynos9810.h): its index */
 
@@ -204,16 +256,28 @@ static uint32_t steps, secs = 3, route_sifs1 = 1, bclk_on, gain, dvfs_khz;
 static uint32_t sbank_bytes = 512, burst = 8;   /* Samsung's S10 values (see the header); set when the field reads 0 */
 static bool sbank_given, burst_given;           /* given on the command line: set whatever the field reads */
 static uint32_t rdma_ctrl0 = UINT32_MAX, rdma_ctrl1 = UINT32_MAX, vol = UINT32_MAX;
-/* seen on the S9: the boot leaves ABOX's SysMMU translating (CTRL 0x4), and sys/hakios.exynos_abox.h names what
- * else a stream without calliope needs */
+/* found on the phone (3 November): the boot leaves ABOX's SysMMU translating (CTRL 0x4), and the T570 work names what
+ * else a stream without calliope needs (sys/hakios.exynos_abox.h) */
 static uint32_t mmu_off = 1;            /* abox_mmu_off: a translating SysMMU switched off (CTRL 0), not refused */
 static uint32_t syspower = 1;           /* abox_syspower: SYSPOWER_CTRL 1 (DRAM on) and the ACLK/BCLK Q-channels kept on */
 static uint32_t rdma_fmt = 1;           /* abox_rdma_fmt: RDMA0 CTRL0's FORMAT, FUNC 0, BUF_UPDATE, SBANK_LIMIT, as calliope */
 static uint32_t ring_pa;                /* abox_ring_pa: the ring at this physical address (below 4 GB, in abox_rmem) */
 static volatile uint32_t busy;          /* a run (boot's or the console's) is going on */
-static uint32_t step;                   /* the step being made, for what is said */
 
-/* the blocks */
+static bool is_8895;
+static uint32_t rmem_pa = ABOX_RMEM_PA, rmem_size = ABOX_RMEM_SIZE;
+static uint32_t uaif_idx = 1u, route_uaif_shift = 4u, rdma_status_off = RDMA_STATUS;
+static uint32_t pmu_gpio_mode = PMU_GPIO_MODE_ABOX, pmu_pad_ret = PMU_PAD_RETENTION_ABOX;
+static uint32_t pmu_cpu_cfg = PMU_ABOX_CPU_CONFIG, pmu_cpu_sts = PMU_ABOX_CPU_STATUS, pmu_cpu_opt = PMU_ABOX_CPU_OPTION;
+static uint32_t pmu_cpu_en = PMU_ABOX_CPU_ENABLE;
+static uint32_t cmu_pll_con3 = CMU_PLL_CON3, cmu_div_uaif = CMU_DIV_UAIF1, cmu_mux_uaif = CMU_MUX_UAIF1;
+static uint32_t aud_div_audif = AUD_DIV_AUDIF, aud_div_uaif = AUD_DIV_UAIF1, cmu_div_uaif_mask = 0x1FFu;
+static uint32_t cmu_gate_bclk = CMU_GATE_BCLK_UAIF1, cmu_gate_rstn = CMU_GATE_RSTN_UAIF1;
+static uint32_t cmu_qch_gpio = CMU_QCH_GPIO, cmu_qch_sysmmu = CMU_QCH_SYSMMU;
+static uint32_t gpio_bank = GPIO_GPB1, gpio_pins_mask = UAIF1_PINS_MASK, gpio_pud_mask = UAIF1_PINS_MASK, gpio_pins_func = UAIF1_PINS_FUNC;
+static uint32_t gpio_pins_pud = UAIF1_PINS_PUD, gpio_pins_idle = UAIF1_PINS_IDLE, gpio_dat_mask = 0xFu;
+
+/* ---- the blocks ---------------------------------------------------------------------------------------------------- */
 
 struct block {
 	const char *name;
@@ -349,7 +413,7 @@ smc(uint64_t function, uint64_t first, uint64_t second, uint64_t third)
 	return x0;
 }
 
-/* what has been done, to be put back */
+/* ---- what has been done, to be put back ----------------------------------------------------------------------------- */
 
 static bool on_at_boot, powered_here, pins_set, uaif_on, rdma_on;
 static vm_offset_t area;                /* the ring and its zeroes */
@@ -358,12 +422,11 @@ static bool area_rmem;                  /* in abox_rmem, mapped once and kept, n
 static uint32_t syspower_was, qch_was;  /* SYSPOWER_CTRL and QCHANNEL_DISABLE before a stream */
 static bool area_kept;                  /* RDMA0 did not say it stopped: the memory is never given back */
 
-/* the amplifiers' hook */
+/* ---- the amplifiers' hook ------------------------------------------------------------------------------------------- */
 
 static const struct hakios_abox_amp *volatile amp_hook;
 static const struct hakios_abox_amp *amp_running;      /* the one started, which is the one stopped */
-static unsigned amp_failures;           /* starts that failed this run (amps_start) */
-static bool amp_given_up, amp_none_said, amp_waited;
+static bool amp_given_up, amp_none_said;
 
 void
 hakios_abox_set_amp(const struct hakios_abox_amp *amp)
@@ -381,18 +444,6 @@ amps_start(void)
 	if (amp_running != NULL || amp_given_up) {
 		return;
 	}
-	if ((amp == NULL || amp->start == NULL) && !amp_waited) {
-		/*
-		 * The amplifiers' driver may register a moment after the first sound: it is waited for, up to a second, once in
-		 * a run. Not at every sound: on a machine or a configuration where no such driver ever registers, each start
-		 * would otherwise hold the stream's thread for that second (this is called again at the next sound).
-		 */
-		amp_waited = true;
-		for (int wait = 0; wait < 100 && (amp_hook == NULL || amp_hook->start == NULL); wait++) {
-			delay_for_interval(10, NSEC_PER_MSEC);
-		}
-		amp = amp_hook;
-	}
 	if (amp == NULL || amp->start == NULL) {
 		/* (looked for again the next time: a driver may register later) */
 		if (!amp_none_said) {
@@ -405,14 +456,16 @@ amps_start(void)
 	    HAKIOS_ABOX_SLOT_BITS, HAKIOS_ABOX_CHANNELS);
 	error = amp->start(HAKIOS_ABOX_RATE, HAKIOS_ABOX_SLOT_BITS, HAKIOS_ABOX_CHANNELS);
 	if (error != 0) {
-		/* (an amplifier that did not come on may the next time: three tries in a run, then no more) */
-		amp_failures++;
-		amp_given_up = amp_failures >= 3;
-		say("abox: %u: %s did not start (%d): %s\n", step, amp->name, error,
-		    amp_given_up ? "the third time: not asked again in this run" : "asked again at the next sound");
+		say("abox: %u: %s did not start (%d): not asked again in this run\n", step, amp->name, error);
+		hakios_keep("abox: amp %s start failed (%d)", amp->name, error);
+		amp_given_up = true;
 		return;
 	}
+	hakios_keep("abox: amp %s started!", amp->name);
 	amp_running = amp;
+	if (amp->status != NULL) {
+		amp->status("started");
+	}
 }
 
 static void
@@ -427,7 +480,7 @@ amps_stop(void)
 	}
 }
 
-/* step 1: look */
+/* ---- step 1: look -------------------------------------------------------------------------------------------------- */
 
 static bool
 step_look(void)
@@ -438,20 +491,15 @@ step_look(void)
 	say("abox: 1: reading the PMU's AUD domain, its pads, ABOX's CPU (nothing of the AUD block itself)\n");
 	(void)peek(&pmu, "AUD_CONFIGURATION", PMU_AUD_CONFIGURATION);
 	status = peek(&pmu, "AUD_STATUS", PMU_AUD_STATUS);
-	(void)peek(&pmu, "GPIO_MODE_ABOX_SYS_PWR_REG", PMU_GPIO_MODE_ABOX);
-	(void)peek(&pmu, "PAD_RETENTION_ABOX_OPTION", PMU_PAD_RETENTION_ABOX);
-	(void)peek(&pmu, "ABOX_CPU_CONFIGURATION", PMU_ABOX_CPU_CONFIG);
-	(void)peek(&pmu, "ABOX_CPU_STATUS", PMU_ABOX_CPU_STATUS);
-	(void)peek(&pmu, "ABOX_CPU_OPTION", PMU_ABOX_CPU_OPTION);
+	(void)peek(&pmu, "GPIO_MODE_ABOX_SYS_PWR_REG", pmu_gpio_mode);
+	(void)peek(&pmu, "PAD_RETENTION_ABOX_OPTION", pmu_pad_ret);
+	(void)peek(&pmu, "ABOX_CPU_CONFIGURATION", pmu_cpu_cfg);
+	(void)peek(&pmu, "ABOX_CPU_STATUS", pmu_cpu_sts);
+	(void)peek(&pmu, "ABOX_CPU_OPTION", pmu_cpu_opt);
 	(void)peek(&pmu, "ABOX_CPU_STANDBY", PMU_ABOX_CPU_STANDBY);
 	on_at_boot = (status & 0xF) == 0xF;
 	say("abox: 1: the AUD domain is %s\n", on_at_boot ? "ON already (the boot left it so)" : (status & 0xF) == 0 ? "off" :
 	    "neither on nor off");
-#if __has_include(<vm/vm_kern_xnu.h>)   /* xnu-12377: hakios_acpm_init() is a stub returning false */
-	error = hakios_acpm_dvfs_get(ACPM_DVFS_AUD, &khz);
-	say("abox: 1: ACPM's AUD DVFS domain (%u): %s %u kHz\n", ACPM_DVFS_AUD, error == 0 ? "at" : "not read, error",
-	    error == 0 ? khz : (uint32_t)error);
-#else
 	if (hakios_acpm_init(say)) {
 		error = hakios_acpm_dvfs_get(ACPM_DVFS_AUD, &khz);
 		say("abox: 1: ACPM's AUD DVFS domain (%u): %s %u kHz\n", ACPM_DVFS_AUD, error == 0 ? "at" : "not read, error", error == 0 ?
@@ -459,11 +507,10 @@ step_look(void)
 	} else {
 		say("abox: 1: no ACPM: the AUD DVFS domain's rate is not known\n");
 	}
-#endif
 	return true;
 }
 
-/* step 2: power */
+/* ---- step 2: power ------------------------------------------------------------------------------------------------- */
 
 static bool
 step_power(void)
@@ -481,21 +528,23 @@ step_power(void)
 		}
 		say("abox: 2: the AUD domain is on after %llu us\n", took);
 	}
-	say("abox: 2: about to make SMC %#x (1, %#x): the DTZPC restore Samsung's CAL makes once the AUD domain has power; "
-	    "Carbon, at EL2, passes it on to EL3\n", ABOX_SMC_PD_ONOFF, ABOX_DTZPC_ARG);
-	answer = smc(ABOX_SMC_PD_ONOFF, 1, ABOX_DTZPC_ARG, 0);
-	say("abox: 2: SMC %#x returned %#llx\n", ABOX_SMC_PD_ONOFF, answer);
-	if ((uint32_t)answer != 0) {
-		if (!powered_here) {
-			say("abox: 2: not 0, but the domain was on before us: what the boot set up is taken to stand\n");
-		} else {
-			say("abox: 2: not 0 (%s): the block's registers may not answer the AP; stopping here\n",
-			    (uint32_t)answer == 0xffffffffu ? "SMCCC's NOT_SUPPORTED" : "taken as a refusal");
-			return false;
+	if (!is_8895) {
+		say("abox: 2: about to make SMC %#x (1, %#x): the DTZPC restore Samsung's CAL makes once the AUD domain has power; "
+		    "Carbon, at EL2, passes it on to EL3\n", ABOX_SMC_PD_ONOFF, ABOX_DTZPC_ARG);
+		answer = smc(ABOX_SMC_PD_ONOFF, 1, ABOX_DTZPC_ARG, 0);
+		say("abox: 2: SMC %#x returned %#llx\n", ABOX_SMC_PD_ONOFF, answer);
+		if ((uint32_t)answer != 0) {
+			if (!powered_here) {
+				say("abox: 2: not 0, but the domain was on before us: what the boot set up is taken to stand\n");
+			} else {
+				say("abox: 2: not 0 (%s): the block's registers may not answer the AP; stopping here\n",
+				    (uint32_t)answer == 0xffffffffu ? "SMCCC's NOT_SUPPORTED" : "taken as a refusal");
+				return false;
+			}
 		}
 	}
 	say("abox: 2: reading ABOX's IP_INDEX at %#x: should the run end here, the block does not answer the AP\n",
-	    ABOX_SFR_PA + ABOX_IP_INDEX);
+	    abox.pa + ABOX_IP_INDEX);
 	id = peek(&abox, "IP_INDEX", ABOX_IP_INDEX);
 	if (id != ABOX_IP_INDEX_VALUE) {
 		say("abox: 2: IP_INDEX is not \"ABOX\" (%#x): stopping here\n", ABOX_IP_INDEX_VALUE);
@@ -509,18 +558,19 @@ step_power(void)
 	(void)peek(&abox, "DYN_CLOCK_OFF", ABOX_DYN_CLOCK_OFF);
 	(void)peek(&abox, "QCHANNEL_DISABLE", ABOX_QCHANNEL_DISABLE);
 	/* bypass: ABOX's CPU stays off, released last of all in abox_enable() and never here */
-	if ((rd(&pmu, PMU_ABOX_CPU_OPTION) & PMU_ABOX_CPU_ENABLE) || (rd(&pmu, PMU_ABOX_CPU_CONFIG) & 1)) {
+	if ((rd(&pmu, pmu_cpu_opt) & pmu_cpu_en) || (rd(&pmu, pmu_cpu_cfg) & 1)) {
 		say("abox: 2: ABOX's CPU is on: off again (abox.c's order: released first, then its power)\n");
-		(void)poke_bits(&pmu, "ABOX_CPU_OPTION", PMU_ABOX_CPU_OPTION, PMU_ABOX_CPU_ENABLE, 0);
-		(void)poke_bits(&pmu, "ABOX_CPU_CONFIGURATION", PMU_ABOX_CPU_CONFIG, 1, 0);
+		(void)poke_bits(&pmu, "ABOX_CPU_OPTION", pmu_cpu_opt, pmu_cpu_en, 0);
+		(void)poke_bits(&pmu, "ABOX_CPU_CONFIGURATION", pmu_cpu_cfg, 1, 0);
 	} else {
 		say("abox: 2: ABOX's CPU is off and stays so (bypass)\n");
 	}
-	(void)peek(&pmu, "ABOX_CPU_STATUS", PMU_ABOX_CPU_STATUS);
+	(void)peek(&pmu, "ABOX_CPU_STATUS", pmu_cpu_sts);
+
 	return true;
 }
 
-/* step 3: clocks */
+/* ---- step 3: clocks ------------------------------------------------------------------------------------------------ */
 
 /* a divider (or a mux) of CMU_AUD set, then its BUSY waited for */
 static bool
@@ -541,7 +591,7 @@ static uint64_t
 pll_hz(void)
 {
 	uint32_t con0 = rd(&cmu, CMU_PLL_CON0), m = (con0 >> 16) & 0x3FF, p = (con0 >> 8) & 0x3F, s = con0 & 7;
-	int64_t k = (int16_t)(rd(&cmu, CMU_PLL_CON3) & 0xFFFF);
+	int64_t k = (int16_t)(rd(&cmu, cmu_pll_con3) & 0xFFFF);
 
 	if (!(con0 & PLL_MUX_SEL)) {
 		return 26000000;
@@ -559,11 +609,11 @@ qch_on(const char *what, uint32_t off)
 	uint32_t v = rd(&cmu, off);
 
 	if (v & QCH_ENABLE) {
-		say("abox: 3: CMU_AUD %s (%#x) = %#x: gated by the hardware by itself, left so\n", what, ABOX_CMU_PA + off, v);
+		say("abox: 3: CMU_AUD %s (%#x) = %#x: gated by the hardware by itself, left so\n", what, cmu.pa + off, v);
 	} else if (!(v & QCH_CLOCK_REQ)) {
 		(void)poke_bits(&cmu, what, off, QCH_CLOCK_REQ, QCH_CLOCK_REQ);
 	} else {
-		say("abox: 3: CMU_AUD %s (%#x) = %#x: its clock already asked on\n", what, ABOX_CMU_PA + off, v);
+		say("abox: 3: CMU_AUD %s (%#x) = %#x: its clock already asked on\n", what, cmu.pa + off, v);
 	}
 }
 
@@ -581,26 +631,32 @@ step_clocks(void)
 	}
 	say("abox: 3: about to write SYSREG_AUD MISC_CON and CMU_AUD (dividers, UAIF1's mux, PLL_AUD, two Q-channels)\n");
 	(void)peek(&cmu, "PLL_CON0", CMU_PLL_CON0);
-	(void)peek(&cmu, "PLL_CON3", CMU_PLL_CON3);
+	(void)peek(&cmu, "PLL_CON3", cmu_pll_con3);
 	(void)peek(&cmu, "MUX_CLK_AUD_CPU", CMU_MUX_CPU);
 	(void)peek(&cmu, "DIV_CLK_AUD_PLL", CMU_DIV_PLL);
 	(void)peek(&cmu, "CONTROLLER_OPTION", CMU_CONTROLLER_OPTION);
-	(void)peek(&cmu, "HCHGEN_CLKMUX", CMU_HCHGEN_CLKMUX);
+	if (!is_8895) {
+		(void)peek(&cmu, "HCHGEN_CLKMUX", CMU_HCHGEN_CLKMUX);
+		(void)peek(&cmu, "QCH ABOX_ACLK", CMU_QCH_ACLK);
+	}
 	(void)peek(&cmu, "QCH ABOX_DUMMY (cpu)", CMU_QCH_DUMMY);
-	(void)peek(&cmu, "QCH ABOX_ACLK", CMU_QCH_ACLK);
-	(void)peek(&cmu, "QCH GPIO_AUD", CMU_QCH_GPIO);
-	(void)peek(&cmu, "GATE BCLK_UAIF1", CMU_GATE_BCLK_UAIF1);
-	(void)peek(&cmu, "GATE RSTNSYNC_UAIF1", CMU_GATE_RSTN_UAIF1);
-	(void)peek(&sysreg, "BUS_COMPONENT_DRCG_EN", SYSREG_DRCG_EN);
+	(void)peek(&cmu, "QCH GPIO_AUD", cmu_qch_gpio);
+	(void)peek(&cmu, "GATE BCLK_UAIF", cmu_gate_bclk);
+	(void)peek(&cmu, "GATE RSTNSYNC_UAIF", cmu_gate_rstn);
+	(void)peek(&sysreg, "BUS_COMPONENT_DRCG_EN", is_8895 ? 0x0200u : SYSREG_DRCG_EN);
 	(void)peek(&sysreg, "SNPS_EMA", SYSREG_SNPS_EMA);
+	if (is_8895) {
+		(void)poke(&sysreg, "BUS_COMPONENT_DRCG_EN", 0x0200, 0xFFFFFFFFu);
+		(void)poke(&sysreg, "L2_CACHE_CON", 0x0328, 1);
+	}
 	(void)poke(&sysreg, "MISC_CON", SYSREG_MISC_CON, 1);
 
 	/* the dividers first, while PLL_AUD may still be off: when it comes up, nothing downstream runs faster than meant */
 	if (!cmu_ratio("DIV_CLK_AUD_BUS", CMU_DIV_BUS, 0x7, AUD_DIV_BUS) ||
 	    !cmu_ratio("DIV_CLK_AUD_BUSP", CMU_DIV_BUSP, 0x3, AUD_DIV_BUSP) ||
-	    !cmu_ratio("DIV_CLK_AUD_AUDIF", CMU_DIV_AUDIF, 0x1FF, AUD_DIV_AUDIF) ||
-	    !cmu_ratio("DIV_CLK_AUD_UAIF1", CMU_DIV_UAIF1, 0x1FF, AUD_DIV_UAIF1) ||
-	    !cmu_ratio("MUX_CLK_AUD_UAIF1", CMU_MUX_UAIF1, 0x1, 0)) {
+	    !cmu_ratio("DIV_CLK_AUD_AUDIF", CMU_DIV_AUDIF, 0x1FF, aud_div_audif) ||
+	    !cmu_ratio("DIV_CLK_AUD_UAIF", cmu_div_uaif, cmu_div_uaif_mask, aud_div_uaif) ||
+	    !cmu_ratio("MUX_CLK_AUD_UAIF", cmu_mux_uaif, 0x1, 0)) {
 		say("abox: 3: a divider or the mux did not take its value\n");
 		return false;
 	}
@@ -608,7 +664,7 @@ step_clocks(void)
 	con0 = rd(&cmu, CMU_PLL_CON0);
 	want = (PLL_AUD_M << 16) | (PLL_AUD_P << 8) | PLL_AUD_S;
 	if ((con0 & (PLL_ENABLE | PLL_STABLE | PLL_MUX_SEL)) == (PLL_ENABLE | PLL_STABLE | PLL_MUX_SEL) &&
-	    (con0 & 0x03FF3F07) == want && (rd(&cmu, CMU_PLL_CON3) & 0xFFFF) == PLL_AUD_K) {
+	    (con0 & 0x03FF3F07) == want && (rd(&cmu, cmu_pll_con3) & 0xFFFF) == PLL_AUD_K) {
 		say("abox: 3: PLL_AUD already runs at M %u P %u S %u K %u: left so\n", PLL_AUD_M, PLL_AUD_P, PLL_AUD_S, PLL_AUD_K);
 	} else {
 		/* ra_set_pll(): off (the mux to OSCCLK first), lock time, K, then M/P/S with ENABLE and the mux, until STABLE */
@@ -621,7 +677,7 @@ step_clocks(void)
 		}
 		(void)poke_bits(&cmu, "PLL_CON0 (off)", CMU_PLL_CON0, PLL_ENABLE, 0);
 		(void)poke_bits(&cmu, "PLL_LOCKTIME", CMU_PLL_LOCKTIME, 0xFFFFF, PLL_AUD_P * PLL_AUD_LOCK);
-		(void)poke_bits(&cmu, "PLL_CON3 (K)", CMU_PLL_CON3, 0xFFFF, PLL_AUD_K);
+		(void)poke_bits(&cmu, "PLL_CON3 (K)", cmu_pll_con3, 0xFFFF, PLL_AUD_K);
 		(void)poke_bits(&cmu, "PLL_CON0 (M P S, on)", CMU_PLL_CON0, 0x03FF3F07 | PLL_MUX_SEL | PLL_ENABLE,
 		    want | PLL_MUX_SEL | PLL_ENABLE);
 		if (!wait_bits(&cmu, CMU_PLL_CON0, PLL_STABLE, PLL_STABLE, 5000, &took)) {
@@ -631,14 +687,36 @@ step_clocks(void)
 		say("abox: 3: PLL_AUD stable after %llu us\n", took);
 	}
 	qch_on("QCH ABOX_DUMMY (abox's cpu clock, which abox_enable() turns on with no firmware yet)", CMU_QCH_DUMMY);
-	qch_on("QCH ABOX_BCLK1 (UAIF1's bclk_gate)", CMU_QCH_BCLK1);
-	qch_on("QCH SYSMMU_AUD (the SysMMU's aclk)", CMU_QCH_SYSMMU);
+	if (!is_8895) {
+		qch_on("QCH ABOX_BCLK1 (UAIF1's bclk_gate)", CMU_QCH_BCLK1);
+	} else {
+		/* Force MANUAL | CG_VAL on UAIF4 and ABOX bus/reset gates (boot calls cal_clk_disable on UAIF4!) */
+		static const uint32_t gates_8895[] = {
+			0x2000, 0x2004, 0x201c, 0x2024, 0x2028, 0x2034, 0x2038, 0x203c, 0x2048,
+			0x204c, 0x2050, 0x2058, 0x205c, 0x2064, 0x2068, 0x206c, 0x2070,
+			0x2074, 0x2080, 0x2084, 0x2088, 0x209c, 0x20a0, 0x20ac, 0x20b0, 0x20b4,
+			0x20b8, 0x20bc, 0x20c4
+		};
+		for (unsigned i = 0; i < sizeof(gates_8895) / sizeof(gates_8895[0]); i++) {
+			uint32_t g = gates_8895[i];
+			wr(&cmu, g, (rd(&cmu, g) & ~(3u << 20)) | (3u << 20));
+		}
+		say("abox: 3: 8895 gates forced: BCLK_UAIF4=%#x RSTN_UAIF4=%#x ACLK=%#x GPIO=%#x TREX=%#x\n",
+		    rd(&cmu, 0x2034), rd(&cmu, 0x20ac), rd(&cmu, 0x201c), rd(&cmu, 0x2058), rd(&cmu, 0x20bc));
+		qch_on("QCH CMU_ABOX", 0x300c);
+		qch_on("QCH GPIO_ABOX", 0x3014);
+		qch_on("QCH LHM_AXI_P_ABOX", 0x3018);
+		qch_on("QCH LHS_AXI_D_ABOX", 0x3020);
+		qch_on("QCH SYSREG_ABOX", 0x3030);
+		qch_on("QCH TREX_ABOX", 0x3034);
+	}
+	qch_on("QCH SYSMMU_AUD (the SysMMU's aclk)", cmu_qch_sysmmu);
 
 	hz = pll_hz();
-	say("abox: 3: PLL_AUD %llu Hz; so ACLK %llu, its APB %llu, AUDIF %llu, UAIF1's BCLK %llu (want 1179648040, 589824020, "
+	say("abox: 3: PLL_AUD %llu Hz; so ACLK %llu, its APB %llu, AUDIF %llu, UAIF%u's BCLK %llu (want 1179648040, 589824020, "
 	    "196608006, 73728002, 1536000)\n", hz, hz / ((rd(&cmu, CMU_DIV_BUS) & 7) + 1),
 	    hz / ((rd(&cmu, CMU_DIV_BUS) & 7) + 1) / ((rd(&cmu, CMU_DIV_BUSP) & 3) + 1), hz / ((rd(&cmu, CMU_DIV_AUDIF) & 0x1FF) + 1),
-	    hz / ((rd(&cmu, CMU_DIV_AUDIF) & 0x1FF) + 1) / ((rd(&cmu, CMU_DIV_UAIF1) & 0x1FF) + 1));
+	    uaif_idx, hz / ((rd(&cmu, CMU_DIV_AUDIF) & 0x1FF) + 1) / ((rd(&cmu, cmu_div_uaif) & cmu_div_uaif_mask) + 1));
 	if (hz < 1179000000 || hz > 1180300000) {
 		say("abox: 3: PLL_AUD is not at the 48 kHz family's rate: stopping here\n");
 		return false;
@@ -646,31 +724,53 @@ step_clocks(void)
 	return true;
 }
 
-/* step 4: pins */
+/* ---- step 4: pins -------------------------------------------------------------------------------------------------- */
 
 static bool
 step_pins(void)
 {
-	say("abox: 4: about to set gpb1-0..3 of GPIO_AUD to UAIF1 (function 2, pull 1, as the device tree's aud-i2s1-bus), then "
-	    "release the pads' retention (PMU)\n");
-	(void)peek(&gpio, "gpb1 DRV", GPIO_GPB1 + GPIO_DRV);
-	(void)peek(&gpio, "gpb1 CONPDN", GPIO_GPB1 + GPIO_CONPDN);
-	(void)peek(&gpio, "gpb1 PUDPDN", GPIO_GPB1 + GPIO_PUDPDN);
-	(void)poke_bits(&gpio, "gpb1 CON", GPIO_GPB1 + GPIO_CON, UAIF1_PINS_MASK, UAIF1_PINS_FUNC);
-	(void)poke_bits(&gpio, "gpb1 PUD", GPIO_GPB1 + GPIO_PUD, UAIF1_PINS_MASK, UAIF1_PINS_PUD);
+	say("abox: 4: about to set %s of GPIO_AUD to UAIF%u (function 2, pull 1), then release pads' retention (PMU)\n",
+	    is_8895 ? "gph3-0..3" : "gpb1-0..3", uaif_idx);
+	(void)peek(&gpio, "gpio DRV", gpio_bank + GPIO_DRV);
+	(void)peek(&gpio, "gpio CONPDN", gpio_bank + GPIO_CONPDN);
+	(void)peek(&gpio, "gpio PUDPDN", gpio_bank + GPIO_PUDPDN);
+	(void)poke_bits(&gpio, "gpio CON", gpio_bank + GPIO_CON, gpio_pins_mask, gpio_pins_func);
+	(void)poke_bits(&gpio, "gpio PUD", gpio_bank + GPIO_PUD, gpio_pud_mask, gpio_pins_pud);
 	pins_set = true;
-	if ((rd(&gpio, GPIO_GPB1 + GPIO_CON) & UAIF1_PINS_MASK) != UAIF1_PINS_FUNC) {
+	if ((rd(&gpio, gpio_bank + GPIO_CON) & gpio_pins_mask) != gpio_pins_func) {
 		say("abox: 4: the pins did not take function 2\n");
 		return false;
 	}
-	/* abox_pad_retention(false): OPTION's bit 28, then GPIO_MODE's bit 0 */
-	(void)poke_bits(&pmu, "PAD_RETENTION_ABOX_OPTION", PMU_PAD_RETENTION_ABOX, PMU_PAD_RELEASE, PMU_PAD_RELEASE);
-	(void)poke_bits(&pmu, "GPIO_MODE_ABOX_SYS_PWR_REG", PMU_GPIO_MODE_ABOX, 1, 1);
-	(void)peek(&gpio, "gpb1 DAT", GPIO_GPB1 + GPIO_DAT);
+	/* abox_pad_retention(false) */
+	if (is_8895) {
+		(void)poke_bits(&pmu, "PAD_RETENTION_ABOX", 0x1208, 1, 1);
+	}
+	(void)poke_bits(&pmu, "PAD_RETENTION_ABOX_OPTION", pmu_pad_ret, PMU_PAD_RELEASE, PMU_PAD_RELEASE);
+	(void)poke_bits(&pmu, "GPIO_MODE_ABOX_SYS_PWR_REG", pmu_gpio_mode, 1, 1);
+	if (is_8895) {
+		uint32_t d_hi, d_lo;
+		wr(&gpio, gpio_bank + GPIO_CON, (rd(&gpio, gpio_bank + GPIO_CON) & ~gpio_pins_mask) | 0x00001111u);
+		wr(&gpio, gpio_bank + GPIO_DAT, rd(&gpio, gpio_bank + GPIO_DAT) | 0x0Fu);
+		spin_us(10);
+		d_hi = rd(&gpio, gpio_bank + GPIO_DAT) & 0x0Fu;
+		wr(&gpio, gpio_bank + GPIO_DAT, rd(&gpio, gpio_bank + GPIO_DAT) & ~0x0Fu);
+		spin_us(10);
+		d_lo = rd(&gpio, gpio_bank + GPIO_DAT) & 0x0Fu;
+		wr(&gpio, gpio_bank + GPIO_CON, (rd(&gpio, gpio_bank + GPIO_CON) & ~gpio_pins_mask) | gpio_pins_func);
+		say("abox: 4: GPIO test gph3-0..3 out hi=%#x lo=%#x (0x0f/0x00 means pads NOT retained)\n", d_hi, d_lo);
+	}
+	(void)peek(&gpio, "gpio CON after", gpio_bank + GPIO_CON);
+	(void)peek(&gpio, "gpio DAT", gpio_bank + GPIO_DAT);
+	if (is_8895) {
+		(void)peek(&pmu, "PMU 0x1208", 0x1208);
+		(void)peek(&pmu, "PMU 0x1308", 0x1308);
+		(void)peek(&pmu, "PMU 0x1400", 0x1400);
+		(void)peek(&pmu, "PMU 0x3048", 0x3048);
+	}
 	return true;
 }
 
-/* step 5: UAIF1 */
+/* ---- step 5: UAIF1 ------------------------------------------------------------------------------------------------- */
 
 static uint32_t
 uaif1_ctrl1(void)
@@ -688,11 +788,10 @@ uaif1_ctrl1(void)
 static void
 pins_toggle(const char *when)
 {
-	uint32_t last = rd(&gpio, GPIO_GPB1 + GPIO_DAT) & 0xF, changes[4] = { 0 };
+	uint32_t last = rd(&gpio, gpio_bank + GPIO_DAT) & gpio_dat_mask, changes[8] = { 0 };
 	uint64_t start = now_us(), took;
-
 	for (int i = 0; i < 4000; i++) {
-		uint32_t now = rd(&gpio, GPIO_GPB1 + GPIO_DAT) & 0xF, diff = now ^ last;
+		uint32_t now = rd(&gpio, gpio_bank + GPIO_DAT) & gpio_dat_mask, diff = now ^ last;
 
 		for (int pin = 0; pin < 4; pin++) {
 			changes[pin] += (diff >> pin) & 1;
@@ -700,14 +799,14 @@ pins_toggle(const char *when)
 		last = now;
 	}
 	took = now_us() - start;
-	say("abox: %u: gpb1-0..3 %s: %u, %u, %u, %u changes in 4000 reads over %llu us\n", step, when, changes[0], changes[1],
-	    changes[2], changes[3], took);
+	say("abox: %u: %s %s: %u, %u, %u, %u changes in 4000 reads over %llu us\n", step,
+	    is_8895 ? "gph3-0..3" : "gpb1-0..3", when, changes[0], changes[1], changes[2], changes[3], took);
 }
 
 static void
 uaif1_enable(bool on)
 {
-	(void)poke_bits(&abox, on ? "UAIF1_CTRL0 (SPK_ENABLE)" : "UAIF1_CTRL0 (SPK_ENABLE off)", ABOX_UAIF_CTRL0(1),
+	(void)poke_bits(&abox, on ? "UAIF1_CTRL0 (SPK_ENABLE)" : "UAIF1_CTRL0 (SPK_ENABLE off)", ABOX_UAIF_CTRL0(uaif_idx),
 	    UAIF_SPK_ENABLE, on ? UAIF_SPK_ENABLE : 0);
 	uaif_on = on;
 }
@@ -719,25 +818,28 @@ step_uaif(void)
 
 	say("abox: 5: about to make UAIF1 the master of an I2S of 2 x %u bits (CTRL1 %#x, Samsung's NB_NF: BCLK_POLARITY 1, "
 	    "WS_POLAR 0)\n", HAKIOS_ABOX_SLOT_BITS, ctrl1);
-	(void)peek(&abox, "UAIF1_STATUS", ABOX_UAIF_STATUS(1));
-	(void)poke_bits(&abox, "UAIF1_CTRL0", ABOX_UAIF_CTRL0(1), UAIF_SPK_ENABLE | UAIF_MODE_MASTER, UAIF_MODE_MASTER);
-	if (poke(&abox, "UAIF1_CTRL1", ABOX_UAIF_CTRL1(1), ctrl1) != ctrl1) {
+	(void)peek(&abox, "UAIF1_STATUS", ABOX_UAIF_STATUS(uaif_idx));
+	(void)poke_bits(&abox, "UAIF_CTRL0", ABOX_UAIF_CTRL0(uaif_idx),
+	    UAIF_SPK_ENABLE | UAIF_MODE_MASTER | (is_8895 ? (1u << 4) : 0u),
+	    UAIF_MODE_MASTER | (is_8895 ? (1u << 4) : 0u));
+	if (poke(&abox, "UAIF1_CTRL1", ABOX_UAIF_CTRL1(uaif_idx), ctrl1) != ctrl1) {
 		return false;
 	}
-	if (bclk_on) {
+	if (bclk_on && !is_8895) {
 		(void)poke_bits(&abox, "QCHANNEL_DISABLE (BCLK_UAIF1)", ABOX_QCHANNEL_DISABLE, QCHANNEL_BCLK_UAIF1, QCHANNEL_BCLK_UAIF1);
 	}
 	/* a moment of UAIF1 alone, nothing routed to it, no amplifier on: do its clocks come out? */
 	pins_toggle("with UAIF1 off");
 	uaif1_enable(true);
 	spin_us(50000);
-	pins_toggle("with UAIF1 on");
-	(void)peek(&abox, "UAIF1_STATUS", ABOX_UAIF_STATUS(1));
+	pins_toggle("with UAIF1 on (MODE=1)");
+	(void)peek(&abox, "UAIF1_STATUS", ABOX_UAIF_STATUS(uaif_idx));
+
 	uaif1_enable(false);
 	return true;
 }
 
-/* step 6: route */
+/* ---- step 6: route ------------------------------------------------------------------------------------------------- */
 
 /*
  * SPUS's sample banks (sys/hakios.exynos_abox.h): all read and said; RDMA0's given abox_sbank's bytes when its SIZE reads
@@ -776,26 +878,28 @@ step_route(void)
 {
 	uint32_t format = ABOX_FORMAT(HAKIOS_ABOX_SLOT_BITS, HAKIOS_ABOX_CHANNELS);
 
-	say("abox: 6: about to route RDMA0 -> SPUS chain 0 (no ASRC) -> %s -> UAIF1\n", route_sifs1 ? "SIFS1" : "SIFS0, the mixer");
+	say("abox: 6: about to route RDMA0 -> SPUS chain 0 (no ASRC) -> %s -> UAIF%u\n",
+	    route_sifs1 ? "SIFS1" : "SIFS0, the mixer", uaif_idx);
 	(void)peek(&abox, "SPUS_CTRL3", ABOX_SPUS_CTRL3);
 	if (route_sifs1) {
 		(void)poke_bits(&abox, "SPUS_CTRL0 (chain 0)", ABOX_SPUS_CTRL0, SPUS_CHAIN_MASK, SPUS_OUT_SIFS1);
 		(void)poke_bits(&abox, "SPUS_CTRL1 (SIFS1 from OUT0)", ABOX_SPUS_CTRL1, SPUS_SIFS1_SEL_MASK, 0);
-		(void)poke_bits(&abox, "ROUTE_CTRL0 (UAIF1 SPK)", ABOX_ROUTE_CTRL0, 0xFu << ROUTE_UAIF1_SHIFT,
-		    ROUTE_SIFS1 << ROUTE_UAIF1_SHIFT);
+		(void)poke_bits(&abox, "ROUTE_CTRL0 (UAIF SPK)", ABOX_ROUTE_CTRL0, 0xFu << route_uaif_shift,
+		    ROUTE_SIFS1 << route_uaif_shift);
+		(void)poke_bits(&abox, "SPUS_CTRL3 (SIFS1_FLUSH)", ABOX_SPUS_CTRL3, 1, 1);
 	} else {
 		(void)poke_bits(&abox, "SPUS_CTRL0 (chain 0)", ABOX_SPUS_CTRL0, SPUS_CHAIN_MASK, SPUS_OUT_SIFS0);
 		(void)poke_bits(&abox, "SPUS_CTRL1 (MIXP_FORMAT)", ABOX_SPUS_CTRL1, SPUS_MIXP_FORMAT_MASK, format);
-		(void)poke_bits(&abox, "ROUTE_CTRL0 (UAIF1 SPK)", ABOX_ROUTE_CTRL0, 0xFu << ROUTE_UAIF1_SHIFT,
-		    ROUTE_SIFS0 << ROUTE_UAIF1_SHIFT);
+		(void)poke_bits(&abox, "ROUTE_CTRL0 (UAIF SPK)", ABOX_ROUTE_CTRL0, 0xFu << route_uaif_shift,
+		    ROUTE_SIFS0 << route_uaif_shift);
 		(void)poke_bits(&abox, "SPUS_CTRL2 (MIXP_FLUSH)", ABOX_SPUS_CTRL2, 1, 1);
 	}
 	sample_banks();
 	return (rd(&abox, ABOX_SPUS_CTRL0) & SPUS_CHAIN_MASK) == (route_sifs1 ? SPUS_OUT_SIFS1 : SPUS_OUT_SIFS0) &&
-	       ((rd(&abox, ABOX_ROUTE_CTRL0) >> ROUTE_UAIF1_SHIFT) & 0xF) == (route_sifs1 ? ROUTE_SIFS1 : ROUTE_SIFS0);
+	       ((rd(&abox, ABOX_ROUTE_CTRL0) >> route_uaif_shift) & 0xF) == (route_sifs1 ? ROUTE_SIFS1 : ROUTE_SIFS0);
 }
 
-/* RDMA0: how the stream's memory is read */
+/* ---- RDMA0: how the stream's memory is read ------------------------------------------------------------------------ */
 
 /*
  * The four things the stream asks of RDMA0. Here the AP does them (bypass). A firmware mode gives the same through
@@ -817,11 +921,9 @@ bypass_prepare(uint64_t pa, uint32_t ring_bytes, uint32_t period_bytes)
 {
 	uint32_t ctrl0, v;
 
-	say("abox: %u: about to program RDMA0 (%#x): the ring at %#llx, %u bytes, periods of %u\n", step, ABOX_SFR_PA + R0(0), pa,
+	say("abox: %u: about to program RDMA0 (%#x): the ring at %#llx, %u bytes, periods of %u\n", step, abox.pa + R0(0), pa,
 	    ring_bytes, period_bytes);
-	for (uint32_t off = 0; off <= RDMA_STATUS; off += 4) {
-		say("abox: %u: RDMA0 +%#04x = %#x\n", step, off, rd(&abox, R0(off)));
-	}
+	say("abox: %u: RDMA0 CTRL0=%#x STATUS=%#x\n", step, rd(&abox, R0(RDMA_CTRL0)), rd(&abox, R0(rdma_status_off)));
 	ctrl0 = rd(&abox, R0(RDMA_CTRL0));
 	if (ctrl0 & RDMA_ENABLE) {
 		(void)poke(&abox, "RDMA0_CTRL0 (off first)", R0(RDMA_CTRL0), ctrl0 & ~RDMA_ENABLE);
@@ -845,9 +947,7 @@ bypass_prepare(uint64_t pa, uint32_t ring_bytes, uint32_t period_bytes)
 	if (rdma_fmt) {
 		uint32_t limit = ((sbank_bytes + 127) / 128) << RDMA_SBANK_LIMIT_SHIFT;
 
-		/* calliope's set-buffer order (the T570's reading of it): FUNC 0, the buffer, SBANK_LIMIT, then CTRL0's
-		 * FORMAT with BUF_UPDATE, BUF_TYPE and EXPAND 0 */
-		if (sbank_bytes != 0 && (rd(&abox, R0(RDMA_SBACK_LIMIT)) & (0x7Fu << RDMA_SBANK_LIMIT_SHIFT)) == 0) {
+		if (!is_8895 && sbank_bytes != 0 && (rd(&abox, R0(RDMA_SBACK_LIMIT)) & (0x7Fu << RDMA_SBANK_LIMIT_SHIFT)) == 0) {
 			(void)poke(&abox, "RDMA0_SBANK_LIMIT (128-byte units, as calliope)", R0(RDMA_SBACK_LIMIT), limit);
 		}
 		(void)poke_bits(&abox, "RDMA0_CTRL0 (FUNC 0, FORMAT 16-bit stereo, BUF_UPDATE; ENABLE kept 0)", R0(RDMA_CTRL0),
@@ -874,7 +974,7 @@ bypass_start(void)
 static bool
 bypass_position(uint32_t *bytes, uint32_t *status)
 {
-	uint32_t s = rd(&abox, R0(RDMA_STATUS));
+	uint32_t s = rd(&abox, R0(rdma_status_off));
 
 	*status = s;
 	*bytes = RDMA_RBUF_OFFSET(s) + RDMA_RBUF_CNT(s);
@@ -890,7 +990,7 @@ bypass_stop(void)
 	(void)poke_bits(&abox, "RDMA0_CTRL0 (ENABLE off)", R0(RDMA_CTRL0), RDMA_ENABLE, 0);
 	stopped = wait_bits(&abox, R0(RDMA_CTRL0), RDMA_ENABLE, 0, DMA_STOP_US, &took);
 	say("abox: %u: RDMA0 %s after %llu us (STATUS %#x)\n", step, stopped ? "stopped" : "has NOT said it stopped", took,
-	    rd(&abox, R0(RDMA_STATUS)));
+	    rd(&abox, R0(rdma_status_off)));
 	rdma_on = !stopped;
 	return stopped;
 }
@@ -901,7 +1001,7 @@ static const struct abox_dma bypass_dma = {
 };
 static const struct abox_dma *dma = &bypass_dma;
 
-/* the stream (steps 7 and 8) */
+/* ---- the stream (steps 7 and 8) ------------------------------------------------------------------------------------ */
 
 /* ABOX's SysMMU must pass the ring's physical address through untranslated */
 static bool
@@ -937,89 +1037,6 @@ sysmmu_passes(void)
 	return true;
 }
 
-
-#if __has_include(<vm/vm_kern_xnu.h>)   /* xnu-12377 */
-/* a contiguous buffer below 4 GB from IOKit, kept for good: iokit/bsddev/IOKitBSDInit.cpp */
-extern vm_offset_t hakios_dma32_alloc(vm_size_t size, uint64_t *pa);
-static uint32_t use_rmem;               /* abox_rmem=1: abox_rmem when IOKit has nothing below 4 GB (Scion's choice) */
-static bool area_failed_said;
-
-/* the ring and its zeroes, had once (at the driver's start, or at the first stream) and never given back */
-static bool
-area_get(void)
-{
-	uint64_t pa = 0;
-	vm_offset_t va;
-
-	if (area != 0) {
-		return true;
-	}
-	if (ring_pa == 0) {
-		va = hakios_dma32_alloc(AREA_BYTES, &pa);
-		if (va != 0 && pa != 0 && pa + AREA_BYTES <= 0x100000000ull && (pa & PAGE_MASK) == 0 &&
-		    (pa + AREA_BYTES <= EXYNOS9810_MEM_DISPLAY_PA || pa >= EXYNOS9810_MEM_DISPLAY_END) &&
-		    pa + AREA_BYTES <= 0xF0000000ull) {
-			area = va;
-			area_pa = pa;
-			area_rmem = false;
-			bzero((void *)area, AREA_BYTES);
-			FlushPoC_DcacheRegion(area, AREA_BYTES);
-			say("abox: the ring's memory: %u KB, physically contiguous, from IOKit at %#llx (below 4 GB, kernel %#lx)\n",
-			    AREA_BYTES / 1024, area_pa, area);
-			return true;
-		}
-		if (va != 0) {
-			/* (kept: a descriptor of IOKit's, never released; not handed to the DMA) */
-			say("abox: IOKit's buffer below 4 GB is at %#llx, inside the display's carve-out or above 0xF0000000: NOT used\n",
-			    pa);
-		}
-		if (!use_rmem) {
-			if (!area_failed_said) {
-				say("abox: !!! NO %u KB of contiguous RAM below 4 GB from IOKit (physical mask 0xFFFFFFFF): ABOX's RDMA0 "
-				    "(32-bit addresses) cannot be given a ring, steps 7-8 will refuse. Boot with extra_ram=1 (kernel RAM "
-				    "below 4 GB), or abox_rmem=1 (ABOX's own reserved memory at %#x, Scion's choice) !!!\n",
-				    AREA_BYTES / 1024, ABOX_RMEM_PA);
-				area_failed_said = true;
-			}
-			return false;
-		}
-	}
-	pa = ring_pa != 0 ? ring_pa : ABOX_RMEM_PA;
-	if (pa < ABOX_RMEM_PA || pa + AREA_BYTES > ABOX_RMEM_PA + ABOX_RMEM_SIZE || (pa & PAGE_MASK) != 0) {
-		say("abox: %#llx is not a page of abox_rmem (%#x + %#x): no ring\n", pa, ABOX_RMEM_PA, ABOX_RMEM_SIZE);
-		return false;
-	}
-	/* abox_rmem: not XNU's RAM on this path; mapped write-combined (uncached), as Scion maps it */
-	area = ml_io_map_unmappable((vm_offset_t)pa, AREA_BYTES, VM_WIMG_WCOMB);
-	if (area == 0) {
-		say("abox: abox_rmem at %#llx could not be mapped\n", pa);
-		return false;
-	}
-	for (uint32_t i = 0; i < AREA_BYTES / 8; i++) {
-		((volatile uint64_t *)area)[i] = 0;
-	}
-	area_pa = pa;
-	area_rmem = true;
-	say("abox: the ring's memory: %u KB in abox_rmem at %#llx (kernel %#lx, uncached)%s\n", AREA_BYTES / 1024, area_pa, area,
-	    ring_pa != 0 ? " (abox_ring_pa)" : " (abox_rmem=1)");
-	return true;
-}
-
-/* before a stream: the ring had (once) and zeroed */
-static bool
-area_alloc(void)
-{
-	if (area == 0) {
-		return area_get();
-	}
-	if (area_rmem) {
-		for (uint32_t i = 0; i < AREA_BYTES / 8; i++) {
-			((volatile uint64_t *)area)[i] = 0;
-		}
-	}
-	return true;
-}
-#else   /* xnu-8796 */
 static bool
 area_alloc(void)
 {
@@ -1038,12 +1055,12 @@ area_alloc(void)
 	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		/* the S9's RAM for the kernel starts above 4 GB (0x880000000): abox_rmem, which the loader keeps out of
 		 * UEFI's and XNU's maps, is ABOX's own below it; mapped write-combined (uncached), as the USB's DMA memory is */
-		uint32_t pa = ring_pa != 0 ? ring_pa : ABOX_RMEM_PA;
+		uint32_t pa = ring_pa != 0 ? ring_pa : rmem_pa;
 
 		area = 0;
-		if (pa < ABOX_RMEM_PA || pa + AREA_BYTES > ABOX_RMEM_PA + ABOX_RMEM_SIZE || (pa & PAGE_MASK) != 0) {
+		if (pa < rmem_pa || pa + AREA_BYTES > rmem_pa + rmem_size || (pa & PAGE_MASK) != 0) {
 			say("abox: %u: no %u KB below 4 GB from the kernel, and %#x is not a page of abox_rmem (%#x + %#x)\n", step,
-			    AREA_BYTES / 1024, pa, ABOX_RMEM_PA, ABOX_RMEM_SIZE);
+			    AREA_BYTES / 1024, pa, rmem_pa, rmem_size);
 			return false;
 		}
 		area = ml_io_map_unmappable(pa, AREA_BYTES, VM_WIMG_WCOMB);
@@ -1074,15 +1091,11 @@ area_alloc(void)
 	return true;
 }
 
-#endif   /* __has_include(<vm/vm_kern_xnu.h>) / area_alloc */
-
 static void
 area_free(void)
 {
 	if (area != 0 && !rdma_on && !area_kept && !area_rmem) {
-#if !__has_include(<vm/vm_kern_xnu.h>)   /* xnu-8796 only: IOKit memory (12377) is never freed */
 		kmem_free(kernel_map, area, AREA_BYTES);
-#endif
 		area = 0;
 	}
 }
@@ -1118,6 +1131,12 @@ abox_sink(const int16_t *frames, uint32_t count)
 		if (peak > sink_peak) {
 			sink_peak = peak;
 		}
+		if (!__atomic_exchange_n(&abox_active_flag, true, __ATOMIC_ACQ_REL)) {
+			hakios_mali_audio_wake();
+		}
+	}
+	if (taken > 0) {
+		(void)thread_wakeup_prim((event_t)&abox_sink_event, FALSE, THREAD_AWAKENED);
 	}
 	return taken;
 }
@@ -1230,9 +1249,10 @@ static uint32_t clock_writes[3];        /* PLL_CON0, DIV AUDIF, DIV UAIF1 as lef
 static void follow_input(void);
 static void follow_headphones(void);
 static volatile bool hp_on;                     /* iOS's sound goes to UAIF0 (the codec, the headphones), not to UAIF1 */
+static volatile uint32_t hp_want;
+static bool live;                               /* WDMA1 runs for iOS */
 static uint32_t mic_for_ios;                    /* abox_mic: /dev/hakios-mic, fed through WDMA1 while iOS listens */
 static uint32_t boot_tone;                      /* abox_tone: with abox=8, step 7's tone at boot too */
-static uint32_t hpf_hz = 200, bass_db;         /* abox_hpf, abox_bass: the guard's tone (hakios_guard_tone) */
 
 static bool
 stream_start(void)
@@ -1243,23 +1263,20 @@ stream_start(void)
 		return false;
 	}
 	hakios_guard_configure(true, gain);
-	hakios_guard_tone(hpf_hz, bass_db);
-	say("abox: the guard: high-pass at %u Hz (abox_hpf), bass shelf +%u dB at 250 Hz (abox_bass), %u.%03u dB of gain (abox_gain)\n",
-	    hakios_guard_hpf_hz(), bass_db > 6 ? 6 : bass_db, gain / 8, gain % 8 * 125);
 	hakios_guard_attenuation(0);            /* the amplifiers taken at Android's loudest: the most careful */
 	hakios_guard_monitor(0);
 	for (uint32_t p = 0; p < PERIODS; p++) {
 		fill_period(p, SILENT);
 	}
 	if (syspower) {
-		/* at stream start: SYSPOWER_CTRL 1 ("DRAM on": ABOX's way out to DRAM kept up) and the bus and
-		 * UAIF1 clocks never gated while it plays */
 		syspower_was = rd(&abox, ABOX_SYSPOWER_CTRL);
-		qch_was = rd(&abox, ABOX_QCHANNEL_DISABLE);
 		(void)poke_bits(&abox, "SYSPOWER_CTRL (DRAM on)", ABOX_SYSPOWER_CTRL, 1, 1);
 		(void)peek(&abox, "SYSPOWER_STATUS", ABOX_SYSPOWER_STATUS);
-		(void)poke_bits(&abox, "QCHANNEL_DISABLE (ACLK, BCLK_UAIF1)", ABOX_QCHANNEL_DISABLE,
-		    QCHANNEL_ACLK | QCHANNEL_BCLK_UAIF1, QCHANNEL_ACLK | QCHANNEL_BCLK_UAIF1);
+		if (!is_8895) {
+			qch_was = rd(&abox, ABOX_QCHANNEL_DISABLE);
+			(void)poke_bits(&abox, "QCHANNEL_DISABLE (ACLK, BCLK_UAIF1)", ABOX_QCHANNEL_DISABLE,
+			    QCHANNEL_ACLK | QCHANNEL_BCLK_UAIF1, QCHANNEL_ACLK | QCHANNEL_BCLK_UAIF1);
+		}
 	}
 	if (!dma->prepare(area_pa, RING_BYTES, PERIOD_BYTES)) {
 		say("abox: %u: RDMA0 did not take the ring\n", step);
@@ -1267,9 +1284,9 @@ stream_start(void)
 	}
 	clock_writes[0] = rd(&cmu, CMU_PLL_CON0);
 	clock_writes[1] = rd(&cmu, CMU_DIV_AUDIF);
-	clock_writes[2] = rd(&cmu, CMU_DIV_UAIF1);
+	clock_writes[2] = rd(&cmu, cmu_div_uaif);
 	say("abox: %u: about to start: UAIF1 first, then RDMA0 (%s), Samsung's order for these links\n", step, dma->name);
-	(void)peek(&abox, "UAIF1_STATUS", ABOX_UAIF_STATUS(1));
+	(void)peek(&abox, "UAIF1_STATUS", ABOX_UAIF_STATUS(uaif_idx));
 	uaif1_enable(true);
 	if (!dma->start()) {
 		return false;
@@ -1281,7 +1298,7 @@ stream_start(void)
 	say("abox: %u: RDMA0 STATUS each ms: %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x\n", step, s[0], s[1], s[2], s[3], s[4], s[5],
 	    s[6], s[7], s[8], s[9]);
 	(void)peek(&abox, "RDMA0_CTRL0", R0(RDMA_CTRL0));
-	(void)peek(&abox, "UAIF1_STATUS", ABOX_UAIF_STATUS(1));
+	(void)peek(&abox, "UAIF1_STATUS", ABOX_UAIF_STATUS(uaif_idx));
 	pins_toggle("with the stream on");
 	return true;
 }
@@ -1299,10 +1316,12 @@ stream_stop(void)
 	if (uaif_on) {
 		uaif1_enable(false);
 	}
-	(void)peek(&abox, "UAIF1_STATUS", ABOX_UAIF_STATUS(1));
+	(void)peek(&abox, "UAIF1_STATUS", ABOX_UAIF_STATUS(uaif_idx));
 	if (syspower && !rdma_on) {
-		(void)poke_bits(&abox, "QCHANNEL_DISABLE (as it was)", ABOX_QCHANNEL_DISABLE, QCHANNEL_ACLK | QCHANNEL_BCLK_UAIF1,
-		    qch_was);
+		if (!is_8895) {
+			(void)poke_bits(&abox, "QCHANNEL_DISABLE (as it was)", ABOX_QCHANNEL_DISABLE, QCHANNEL_ACLK | QCHANNEL_BCLK_UAIF1,
+			    qch_was);
+		}
 		(void)poke_bits(&abox, "SYSPOWER_CTRL (as it was)", ABOX_SYSPOWER_CTRL, 1, syspower_was);
 	}
 	area_free();
@@ -1317,8 +1336,8 @@ stream_run(uint64_t tone_until_us, uint64_t until_us)
 {
 	uint64_t start = now_us(), last_report = start, last_volume = 0, clock_from = 0;
 	uint64_t read_bytes = 0, read_at_report = 0, refilled = 0, outside = 0;
-	uint32_t next_fill = 0, last_pos = 0, reports = 0;
-	bool moved = false, by_clock = false, muted = false, said_outside = false;
+	uint32_t next_fill = 0, last_pos = 0, reports = 0, silent_periods = 0;
+	bool moved = false, by_clock = false, muted = false, said_outside = false, was_ring_quiet = false;
 
 	for (;;) {
 		uint64_t now = now_us();
@@ -1330,7 +1349,7 @@ stream_run(uint64_t tone_until_us, uint64_t until_us)
 		if (!(rd(&abox, R0(RDMA_CTRL0)) & RDMA_ENABLE)) {
 			say("abox: %u: RDMA0's ENABLE reads 0 of itself (CTRL0 %#x, STATUS %#x): the stream stops; whether RDMA0 still "
 			    "reads is not known, so its memory is never given back\n", step, rd(&abox, R0(RDMA_CTRL0)),
-			    rd(&abox, R0(RDMA_STATUS)));
+			    rd(&abox, R0(rdma_status_off)));
 			rdma_on = false;
 			area_kept = true;
 			return false;
@@ -1365,10 +1384,33 @@ stream_run(uint64_t tone_until_us, uint64_t until_us)
 		}
 		hw = by_clock ? (uint32_t)(((now - clock_from) * BYTES_PER_SECOND / 1000000) % RING_BYTES) :
 		    pos < RING_BYTES ? pos : next_fill * PERIOD_BYTES;
-		while (next_fill != hw / PERIOD_BYTES) {
-			fill_period(next_fill, steps < 8 ? (now < tone_until_us ? TONE : SILENT) : SINK);
-			next_fill = (next_fill + 1) % PERIODS;
-			refilled++;
+		uint64_t sounded_now = last_sound_us;
+		if (amp_running != NULL || hp_on || sink_head != sink_tail) {
+			__atomic_store_n(&abox_active_flag, true, __ATOMIC_RELEASE);
+		} else if (sounded_now == 0 || (now > sounded_now && now - sounded_now > QUIET_STOP_US)) {
+			__atomic_store_n(&abox_active_flag, false, __ATOMIC_RELEASE);
+		}
+		bool ring_quiet = (steps >= 8 && amp_running == NULL && !hp_on && !live &&
+		    sink_head == sink_tail && (sounded_now == 0 || (now > sounded_now && now - sounded_now > QUIET_STOP_US)));
+		if (ring_quiet && silent_periods >= PERIODS) {
+			was_ring_quiet = true;
+			next_fill = hw / PERIOD_BYTES;
+		} else {
+			if (was_ring_quiet) {
+				was_ring_quiet = false;
+				next_fill = hw / PERIOD_BYTES;
+			}
+			while (next_fill != hw / PERIOD_BYTES) {
+				bool had_audio = (step < 8) || (sink_head != sink_tail) || amp_running != NULL || hp_on;
+				fill_period(next_fill, step < 8 ? (now < tone_until_us ? TONE : SILENT) : SINK);
+				next_fill = (next_fill + 1) % PERIODS;
+				refilled++;
+				if (had_audio) {
+					silent_periods = 0;
+				} else if (silent_periods < PERIODS) {
+					silent_periods++;
+				}
+			}
 		}
 
 		/* step 8: the amplifiers while iOS plays, and not while it is muted or the headphones have the sound */
@@ -1418,16 +1460,16 @@ stream_run(uint64_t tone_until_us, uint64_t until_us)
 			    (now - start) / 1000000, (now - start) / 100000 % 10, status, (status & RDMA_PROGRESS) ? 1u : 0u,
 			    RDMA_RBUF_OFFSET(status),
 			    RDMA_RBUF_CNT(status), rate, BYTES_PER_SECOND, by_clock ? " (refilled by the clock)" : "", refilled,
-			    rd(&abox, R0(RDMA_CTRL0)), rd(&abox, ABOX_UAIF_STATUS(1)));
+			    rd(&abox, R0(RDMA_CTRL0)), rd(&abox, ABOX_UAIF_STATUS(uaif_idx)));
 			if (steps >= 8) {
 				say("abox: 8: from iOS %llu frames (%llu lost), %llu fed, %llu periods short of frames\n", sink_frames, sink_lost,
 				    fed_frames, short_periods);
 				guard_say();
 			}
 			if (rd(&cmu, CMU_PLL_CON0) != clock_writes[0] || rd(&cmu, CMU_DIV_AUDIF) != clock_writes[1] ||
-			    rd(&cmu, CMU_DIV_UAIF1) != clock_writes[2]) {
+			    rd(&cmu, cmu_div_uaif) != clock_writes[2]) {
 				say("abox: %u: CMU_AUD changed under us: PLL_CON0 %#x, DIV AUDIF %#x, DIV UAIF1 %#x (were %#x, %#x, %#x)\n", step,
-				    rd(&cmu, CMU_PLL_CON0), rd(&cmu, CMU_DIV_AUDIF), rd(&cmu, CMU_DIV_UAIF1), clock_writes[0], clock_writes[1],
+				    rd(&cmu, CMU_PLL_CON0), rd(&cmu, CMU_DIV_AUDIF), rd(&cmu, cmu_div_uaif), clock_writes[0], clock_writes[1],
 				    clock_writes[2]);
 			}
 			if (amp_running != NULL && amp_running->status != NULL && (steps < 8 || reports % 6 == 0)) {
@@ -1437,7 +1479,20 @@ stream_run(uint64_t tone_until_us, uint64_t until_us)
 			read_at_report = read_bytes;
 			reports++;
 		}
-		delay_for_interval(POLL_MS, NSEC_PER_MSEC);
+		if (ring_quiet && silent_periods >= PERIODS && hp_want == hp_on &&
+		    (!mic_for_ios || !hakios_audio_input_wanted())) {
+			uint32_t wait_ms = hakios_panel_asleep() ? 200u : 50u;
+			uint64_t wait_span;
+
+			nanoseconds_to_absolutetime((uint64_t)wait_ms * NSEC_PER_MSEC, &wait_span);
+			(void)assert_wait_deadline((event_t)&abox_sink_event, THREAD_UNINT, mach_absolute_time() + wait_span);
+			if (sink_head != sink_tail || hp_want != hp_on) {
+				(void)thread_wakeup_prim((event_t)&abox_sink_event, FALSE, THREAD_AWAKENED);
+			}
+			(void)thread_block(NULL);
+		} else {
+			delay_for_interval(POLL_MS, NSEC_PER_MSEC);
+		}
 	}
 }
 
@@ -1456,6 +1511,9 @@ step_stream(void)
 	t = now_us();
 	say("abox: 7: the tone for %u s (1 kHz, -20 dBFS, both channels), through the speakers' guard\n", secs);
 	ok = stream_run(t + secs * 1000000ull, t + secs * 1000000ull + 200000);
+	if (amp_running != NULL && amp_running->status != NULL) {
+		amp_running->status("tone_end");
+	}
 	guard_say();
 	return ok;
 }
@@ -1465,10 +1523,13 @@ static void
 step_sink(void)
 {
 	if (!stream_start()) {
+		hakios_keep("abox: 8: stream_start FAILED (8895=%d)", is_8895);
 		return;
 	}
-	hakios_audio_set_sink("ABOX: RDMA0 -> UAIF1 -> the speakers", abox_sink);
+	hakios_audio_set_sink(is_8895 ? "ABOX: RDMA0 -> UAIF4 -> MAX98506" : "ABOX: RDMA0 -> UAIF1 -> the speakers", abox_sink);
 	say("abox: 8: /dev/hakios-audio plays through ABOX; the amplifiers start when iOS plays\n");
+	hakios_keep("abox: 8: sink active (8895=%d uaif=%u amp=%s)", is_8895, uaif_idx,
+	    amp_hook && amp_hook->name ? amp_hook->name : "none");
 	if (mic_for_ios && hakios_audio_input_create("the Galaxy S9's main microphone (the codec's IN3L) through ABOX's UAIF0 and "
 	    "WDMA1, while iOS listens (abox_mic=1)")) {
 		say("abox: 8: /dev/hakios-mic: the codec's microphone, recorded through WDMA1 whenever iOS listens\n");
@@ -1479,10 +1540,13 @@ step_sink(void)
 	stream_stop();
 }
 
-/* capture: the codec's microphone, UAIF0 -> NSRC0 -> SPUM (no ASRC) -> SIFM0 -> WDMA1 ("abox rec S") */
+/* ---- the whole ----------------------------------------------------------------------------------------------------- */
+
+/* ---- capture: the codec's microphone, UAIF0 -> NSRC0 -> SPUM (no ASRC) -> SIFM0 -> WDMA1 ("abox rec S") ------------ */
 
 /*
- * What Samsung's firmware would do for a capture stream, done by the AP as for RDMA0 (the Galaxy Tab Active3's work without firmware names the WDMAs' registers, the same as the RDMAs' at 0x17C52000 + 0x100 n, and the route:
+ * What Samsung's firmware would do for a capture stream, done by the AP as for RDMA0 (the Galaxy Tab Active3's
+ * firmware-less work names the WDMAs' registers, the same as the RDMAs' at 0x17C52000 + 0x100 n, and the route:
  * ROUTE_CTRL1's NSRCn = 8 + n for UAIFn, SPUM_CTRL0's ASRC [4n+4] and OUT [4n+7] clear for WDMA, SIFMn flushed through
  * SPUM_CTRL3 bit n, WDMAn+1 then writes it; UAIFn's CTRL0 DATA_MODE 1 and IRQ_MODE 0 on the microphone's side, as
  * abox_if_startup() sets them). UAIF0 is the S9's codec link (mixer_paths.xml: "UAIF0 - CODEC for normal Playback and
@@ -1493,13 +1557,13 @@ step_sink(void)
  *
  * The ring is 64 KB of abox_rmem at +1 MB, 16 periods of 4 KB (STATUS's offset reaches 128 KB); a thread follows WDMA1's
  * STATUS every millisecond and copies what it has written to the recording, abox_rmem at +2 MB (up to 10 s). Then each
- * channel's mean, RMS and peak are said, and the recording goes to the USB console in its picture framing (16-bit
- * little-endian stereo at 48 kHz, the picture header only frames the bytes).
+ * channel's mean, RMS and peak are said, and the recording goes to the USB console as a camshot's bytes do (16-bit
+ * little-endian stereo at 48 kHz, "camshot ... RGB" in the header only because it rides that framing).
  */
-#define CMU_DIV_UAIF0           EXYNOS_ABOX_CMU_DIV_UAIF0
-#define CMU_MUX_UAIF0           EXYNOS_ABOX_CMU_MUX_UAIF0
-#define CMU_QCH_BCLK0           EXYNOS_ABOX_CMU_QCH_BCLK0
-#define GPIO_GPB0               EXYNOS_ABOX_GPIO_GPB0
+#define CMU_DIV_UAIF0           0x1824
+#define CMU_MUX_UAIF0           0x1004
+#define CMU_QCH_BCLK0           0x3028
+#define GPIO_GPB0               0x0000
 #define UAIF0_PINS_MASK         0xFFFF0u        /* gpb0-1..4 */
 #define UAIF0_PINS_FUNC         0x22220u
 #define UAIF0_PINS_PUD          0x11110u
@@ -1513,10 +1577,10 @@ step_sink(void)
 #define ROUTE_NSRC_UAIF0        8u
 #define ABOX_WDMA(n)            (0x2000 + 0x100 * (n))
 #define W1(reg)                 (ABOX_WDMA(1) + (reg))
-#define REC_RING_PA             (ABOX_RMEM_PA + 0x100000u)
+#define REC_RING_PA             (rmem_pa + 0x100000u)
 #define REC_RING_BYTES          0x10000u
 #define REC_PERIOD_BYTES        0x1000u
-#define REC_STORE_PA            (ABOX_RMEM_PA + 0x200000u)
+#define REC_STORE_PA            (rmem_pa + 0x200000u)
 #define REC_MAX_SECS            10u
 #define REC_STORE_BYTES         (REC_MAX_SECS * BYTES_PER_SECOND)
 
@@ -1605,16 +1669,23 @@ rec_levels(uint32_t frames)
 static bool
 uaif0_prepare(void)
 {
-	if (!cmu_ratio("DIV_CLK_AUD_UAIF0", CMU_DIV_UAIF0, 0x1FF, AUD_DIV_UAIF1) ||
+	if (!cmu_ratio("DIV_CLK_AUD_UAIF0", is_8895 ? 0x1828u : CMU_DIV_UAIF0, 0x1FF, AUD_DIV_UAIF1) ||
 	    !cmu_ratio("MUX_CLK_AUD_UAIF0", CMU_MUX_UAIF0, 0x1, 0)) {
 		return false;
 	}
-	qch_on("QCH ABOX_BCLK0 (UAIF0's bclk_gate)", CMU_QCH_BCLK0);
+	if (is_8895) {
+		(void)poke_bits(&cmu, "CMU_ABOX GATE BCLK_UAIF0", 0x2024, (1u << 20) | (1u << 21), (1u << 20) | (1u << 21));
+		(void)poke_bits(&cmu, "CMU_ABOX RSTNSYNC UAIF0", 0x209c, (1u << 20) | (1u << 21), (1u << 20) | (1u << 21));
+	} else {
+		qch_on("QCH ABOX_BCLK0 (UAIF0's bclk_gate)", CMU_QCH_BCLK0);
+	}
 	(void)poke_bits(&gpio, "gpb0 CON (UAIF0)", GPIO_GPB0 + GPIO_CON, UAIF0_PINS_MASK, UAIF0_PINS_FUNC);
 	(void)poke_bits(&gpio, "gpb0 PUD", GPIO_GPB0 + GPIO_PUD, UAIF0_PINS_MASK, UAIF0_PINS_PUD);
 	rec_pins_set = true;
-	(void)poke_bits(&pmu, "PAD_RETENTION_ABOX_OPTION", PMU_PAD_RETENTION_ABOX, PMU_PAD_RELEASE, PMU_PAD_RELEASE);
-	(void)poke_bits(&pmu, "GPIO_MODE_ABOX_SYS_PWR_REG", PMU_GPIO_MODE_ABOX, 1, 1);
+	if (!is_8895) {
+		(void)poke_bits(&pmu, "PAD_RETENTION_ABOX_OPTION", PMU_PAD_RETENTION_ABOX, PMU_PAD_RELEASE, PMU_PAD_RELEASE);
+		(void)poke_bits(&pmu, "GPIO_MODE_ABOX_SYS_PWR_REG", PMU_GPIO_MODE_ABOX, 1, 1);
+	}
 	(void)poke(&abox, "UAIF0_CTRL1", ABOX_UAIF_CTRL1(0), uaif1_ctrl1());
 	(void)poke_bits(&abox, "UAIF0_CTRL0 (master, DATA_MODE 1, IRQ_MODE 0)", ABOX_UAIF_CTRL0(0),
 	    UAIF_MODE_MASTER | UAIF_DATA_MODE | UAIF_IRQ_MODE, UAIF_MODE_MASTER | UAIF_DATA_MODE);
@@ -1661,12 +1732,12 @@ rec_prepare(void)
 	(void)poke_bits(&abox, "SPUM_CTRL0 (NSRC0: no ASRC, out to WDMA)", ABOX_SPUM_CTRL0, (1u << 4) | (1u << 7), 0);
 	(void)poke(&abox, "SPUM_CTRL3 (SIFM0 flushed)", ABOX_SPUM_CTRL3, 1);
 	/* NSRC0's sample bank: reads 0 after the boot, and with it 0 WDMA1 waits (PROGRESS, no byte) and UAIF0 says
-	 * ERROR_OF_MIC; given 512 bytes (SIZE [29:20] in 16-byte units, as for RDMA0) it runs */
+	 * ERROR_OF_MIC; given 512 bytes (SIZE [29:20] in 16-byte units, as for RDMA0) it runs (phone 1, 3 November) */
 	if ((rd(&abox, ABOX_SPUM_SBANK_NSRC0) & SBANK_SIZE_MASK) == 0) {
 		(void)poke_bits(&abox, "SPUM_SBANK_NSRC0 (SIZE 512 bytes)", ABOX_SPUM_SBANK_NSRC0, SBANK_SIZE_MASK,
 		    (512u / 16) << SBANK_SIZE_SHIFT);
 	}
-	/* the firmware's set-buffer order: volume, FUNC 0, the buffer, the period, then CTRL0's fields */
+	/* the firmware's set-buffer order (the T570 work): volume, FUNC 0, the buffer, the period, then CTRL0's fields */
 	(void)poke_bits(&abox, "WDMA1_VOL_FACTOR", W1(RDMA_VOL_FACTOR), RDMA_VOL_MASK, 0x800000);
 	(void)poke_bits(&abox, "WDMA1_CTRL0 (FUNC 0, off)", W1(RDMA_CTRL0), RDMA_FUNC_MASK | RDMA_ENABLE, 0);
 	(void)poke(&abox, "WDMA1_BUF_STR", W1(RDMA_BUF_STR), REC_RING_PA);
@@ -1799,7 +1870,7 @@ rec_thread(__unused void *arg, __unused wait_result_t result)
 	thread_terminate(current_thread());
 }
 
-/* the microphone for iOS: /dev/hakios-mic, while it is open (abox_mic=1, with abox=8) */
+/* ---- the microphone for iOS: /dev/hakios-mic, while it is open (abox_mic=1, with abox=8) ------------------------------ */
 
 /*
  * The capture of "abox rec" made continuous: whenever Darwin's audio server has /dev/hakios-mic open (its input runs:
@@ -1811,7 +1882,7 @@ rec_thread(__unused void *arg, __unused wait_result_t result)
  * said (its length, RMS, peak, how many samples were exactly 0). A start that fails (WDMA1 never moves) is not tried
  * again until Darwin closes and opens the device. The codec's side (cs47l93=6: the microphone and AIF1) is made at boot.
  */
-static bool live, live_refused;                 /* WDMA1 runs for iOS; it did not start: not again until iOS closes */
+static bool live_refused;                       /* it did not start: not again until iOS closes */
 static uint32_t live_last;                      /* how far into the ring WDMA1's samples have been taken */
 static uint64_t live_frames, live_squares, live_began_us, live_said_us;
 static uint32_t live_peak, live_zeroes, live_count;
@@ -1928,7 +1999,7 @@ follow_input(void)
 	}
 }
 
-/* the headphones: iOS's sound to UAIF0, the codec's AIF1 (hakios.cs47l93.c, cs47l93_hp=1) */
+/* ---- the headphones: iOS's sound to UAIF0, the codec's AIF1 (hakios.cs47l93.c, cs47l93_hp=1) ------------------------ */
 
 /*
  * With something plugged into the jack, the codec's driver asks for the sound (hakios_abox_headphones(true)) before it
@@ -1940,9 +2011,8 @@ follow_input(void)
  *   off  UAIF0's SPK_ENABLE off, its route as it was, UAIF0 released unless the microphone runs; the amplifiers start
  *        again the next time iOS plays
  * INFERRED: that one SIF may feed two UAIFs at once (the route is a field per UAIF; Samsung's DAPM routes
- * "UAIF0 SPK" and "UAIF1 SPK" each with its own mux) ; the headphones test is what settles it.
+ * "UAIF0 SPK" and "UAIF1 SPK" each with its own mux) -- the owner's test (docs: starlte, the headphones) says.
  */
-static volatile uint32_t hp_want;
 static uint32_t hp_route_was;
 
 bool
@@ -1952,6 +2022,7 @@ hakios_abox_headphones(bool on)
 		return false;           /* no stream for iOS: nothing to route */
 	}
 	hp_want = on;
+	(void)thread_wakeup_prim((event_t)&abox_sink_event, FALSE, THREAD_AWAKENED);
 	for (int i = 0; i < 100 && hp_on != on; i++) {
 		delay_for_interval(2, NSEC_PER_MSEC);
 	}
@@ -2009,9 +2080,9 @@ put_back(void)
 		stream_stop();
 	}
 	if (pins_set) {
-		(void)poke_bits(&gpio, "gpb1 CON (idle)", GPIO_GPB1 + GPIO_CON, UAIF1_PINS_MASK, UAIF1_PINS_IDLE);
+		(void)poke_bits(&gpio, "gpio CON (idle)", gpio_bank + GPIO_CON, gpio_pins_mask, gpio_pins_idle);
 		/* abox_pad_retention(true): GPIO_MODE's bit 0, so that the pads are held through the power-down */
-		(void)poke_bits(&pmu, "GPIO_MODE_ABOX_SYS_PWR_REG", PMU_GPIO_MODE_ABOX, 1, 1);
+		(void)poke_bits(&pmu, "GPIO_MODE_ABOX_SYS_PWR_REG", pmu_gpio_mode, 1, 1);
 	}
 	if (powered_here && !rdma_on) {
 		(void)poke_bits(&pmu, "AUD_CONFIGURATION (off)", PMU_AUD_CONFIGURATION, 0xF, 0);
@@ -2039,6 +2110,11 @@ abox_thread_run(void)
 	}
 	for (step = 1; step <= steps && step <= STEPS; step++) {
 		say("abox: %u: %s\n", step, step_names[step]);
+		if (step == 7 && is_8895 && boot_tone) {
+			for (int w = 0; w < 150 && amp_hook == NULL; w++) {
+				delay_for_interval(10, NSEC_PER_MSEC);
+			}
+		}
 		if (step == 7 && steps >= 8 && !boot_tone) {
 			/* (step 8 starts the same stream itself: the tone was only a test, heard at every boot) */
 			say("abox: 7: no test tone on the way to step 8 (abox_tone=1 plays it)\n");
@@ -2052,6 +2128,7 @@ abox_thread_run(void)
 		}
 		if (!fn[step - 1]()) {
 			say("abox: %u: failed; nothing more is done\n", step);
+			hakios_keep("abox: step %u (%s) FAILED (8895=%d)", step, step_names[step], is_8895);
 			break;
 		}
 	}
@@ -2074,11 +2151,16 @@ hakios_exynos_abox_quiesce(void)
 	uint64_t took = 0;
 	bool stopped = true;
 
+	if (abox_diag_len > 0) {
+		loader_log_line("\n--- abox boot diag ---\n");
+		loader_log_line(abox_diag);
+		loader_log_line("--- end abox diag ---\n");
+	}
+
 	if (abox.va != 0 && (wdma_on || uaif0_on || hp_on)) {
-		/* the microphone's capture and the headphones: WDMA1 writes into abox_rmem, UAIF0 clocks the codec */
 		wr(&abox, W1(RDMA_CTRL0), rd(&abox, W1(RDMA_CTRL0)) & ~RDMA_ENABLE);
 		wr(&abox, ABOX_UAIF_CTRL0(0), rd(&abox, ABOX_UAIF_CTRL0(0)) & ~(UAIF_MIC_ENABLE | UAIF_SPK_ENABLE));
-		say("abox: at the run's end: WDMA1 and UAIF0 off (UAIF0 CTRL0 %#x)\n", rd(&abox, ABOX_UAIF_CTRL0(0)));
+		loader_log_line("abox: at the run's end: WDMA1 and UAIF0 off\n");
 	}
 	if (abox.va == 0 || (!rdma_on && !uaif_on)) {
 		return;
@@ -2088,9 +2170,20 @@ hakios_exynos_abox_quiesce(void)
 		stopped = wait_bits(&abox, R0(RDMA_CTRL0), RDMA_ENABLE, 0, DMA_STOP_US, &took);
 	}
 	spin_us(FIFO_FLUSH_US);
-	wr(&abox, ABOX_UAIF_CTRL0(1), rd(&abox, ABOX_UAIF_CTRL0(1)) & ~UAIF_SPK_ENABLE);
-	say("abox: at the run's end: RDMA0 %s (%llu us), UAIF1's SPK_ENABLE off (CTRL0 %#x)\n", stopped ? "stopped" :
-	    "has NOT said it stopped", took, rd(&abox, ABOX_UAIF_CTRL0(1)));
+	wr(&abox, ABOX_UAIF_CTRL0(uaif_idx), rd(&abox, ABOX_UAIF_CTRL0(uaif_idx)) & ~UAIF_SPK_ENABLE);
+	{
+		char msg[128];
+		snprintf(msg, sizeof(msg), "abox: at the run's end: RDMA0 %s (%llu us), UAIF%u CTRL0 %#x\n",
+		    stopped ? "stopped" : "NOT stopped", took, uaif_idx, rd(&abox, ABOX_UAIF_CTRL0(uaif_idx)));
+		loader_log_line(msg);
+	}
+}
+
+const char *hakios_abox_diag(void);
+const char *
+hakios_abox_diag(void)
+{
+	return abox_diag;
 }
 
 void
@@ -2101,8 +2194,52 @@ hakios_exynos_abox_init(void)
 	if (!PE_parse_boot_argn("abox", &steps, sizeof(steps)) || steps == 0) {
 		return;
 	}
-	if (pe_arm_get_soc_base_phys() != STARLTE_SOC_BASE) {
-		return;                 /* not the Exynos 9810 */
+	{
+		DTEntry node;
+		void const *prop = NULL;
+		unsigned int psize = 0;
+		bool greatlte = (SecureDTLookupEntry(NULL, "/arm-io", &node) == kSuccess &&
+		    SecureDTGetProperty(node, "device_type", &prop, &psize) == kSuccess &&
+		    psize >= 8 && (strncmp(prop, "greatlte", 8) == 0 || strncmp(prop, "dreamlte", 8) == 0));
+		if (greatlte) {
+			is_8895 = true;
+			pmu.pa = 0x16480000u;
+			cmu.pa = 0x13E00000u;
+			sysreg.pa = 0x13E20000u;
+			abox.pa = 0x13E50000u;
+			gpio.pa = 0x13E60000u;
+			mmu.pa = 0x13E30000u;
+			rmem_pa = 0xEA800000u;
+			rmem_size = 0x00400000u;
+			uaif_idx = 4u;                /* Note8 MAX98506 is wired to ABOX UAIF4 (0x0540) on gph3-0..3 */
+			route_uaif_shift = 16u;       /* ROUTE_CTRL0 [19:16] = UAIF4 SPK */
+			rdma_status_off = 0x20u;
+			pmu_gpio_mode = 0x1308u;
+			pmu_pad_ret = 0x3048u;
+			pmu_cpu_cfg = 0x2520u;
+			pmu_cpu_sts = 0x2524u;
+			pmu_cpu_opt = 0x2528u;
+			pmu_cpu_en = (1u << 15);
+			cmu_pll_con3 = 0x012cu;
+			cmu_div_uaif = 0x1838u;       /* DIV_CLK_ABOX_UAIF4 */
+			cmu_mux_uaif = 0x1014u;       /* MUX_CLK_ABOX_UAIF4 */
+			aud_div_audif = 23u;          /* 1179.648 MHz / 24 = 49.152 MHz */
+			aud_div_uaif = 31u;           /* 49.152 MHz / 32 = 1.536 MHz (5-bit DIVRATIO max 31) */
+			cmu_div_uaif_mask = 0x1Fu;
+			cmu_gate_bclk = 0x2034u;      /* BCLK_UAIF4 */
+			cmu_gate_rstn = 0x20acu;      /* RSTNSYNC_CLK_ABOX_UAIF4 */
+			cmu_qch_gpio = 0x3014u;
+			cmu_qch_sysmmu = 0x302cu;
+			gpio_bank = 0x040u;           /* gph3 */
+			gpio_pins_mask = 0x0000FFFFu; /* gph3-0..3 CON */
+			gpio_pud_mask = 0x000000FFu;  /* gph3-0..3 PUD (2 bits/pin on bank_type_off) */
+			gpio_pins_func = 0x00002222u;
+			gpio_pins_pud = 0x00000055u;
+			gpio_pins_idle = 0u;
+			gpio_dat_mask = 0x0Fu;
+		} else if (pe_arm_get_soc_base_phys() != STARLTE_SOC_BASE) {
+			return;                 /* neither Exynos 8895 nor 9810 */
+		}
 	}
 	steps = steps > STEPS ? STEPS : steps;
 	PE_parse_boot_argn("abox_secs", &secs, sizeof(secs));
@@ -2113,8 +2250,6 @@ hakios_exynos_abox_init(void)
 	PE_parse_boot_argn("abox_vol", &vol, sizeof(vol));
 	PE_parse_boot_argn("abox_bclk_on", &bclk_on, sizeof(bclk_on));
 	PE_parse_boot_argn("abox_gain", &gain, sizeof(gain));
-	PE_parse_boot_argn("abox_hpf", &hpf_hz, sizeof(hpf_hz));
-	PE_parse_boot_argn("abox_bass", &bass_db, sizeof(bass_db));
 	PE_parse_boot_argn("abox_dvfs", &dvfs_khz, sizeof(dvfs_khz));
 	gain = gain > HAKIOS_GUARD_MAX_GAIN ? HAKIOS_GUARD_MAX_GAIN : gain;
 	sbank_given = PE_parse_boot_argn("abox_sbank", &sbank_bytes, sizeof(sbank_bytes));
@@ -2127,15 +2262,6 @@ hakios_exynos_abox_init(void)
 	PE_parse_boot_argn("abox_ring_pa", &ring_pa, sizeof(ring_pa));
 	PE_parse_boot_argn("abox_mic", &mic_for_ios, sizeof(mic_for_ios));
 	PE_parse_boot_argn("abox_tone", &boot_tone, sizeof(boot_tone));
-#if __has_include(<vm/vm_kern_xnu.h>)   /* xnu-12377: abox_rmem boot-arg; early ring alloc (below-4-GB RAM is scarce) */
-	PE_parse_boot_argn("abox_rmem", &use_rmem, sizeof(use_rmem));
-	if (steps >= 7) {
-		(void)area_get();
-	}
-	if (steps >= 8) {
-		hakios_audio_init();    /* xnu-12377: /dev/hakios-audio, made with abox=8 (the 8796 tree makes it at every boot) */
-	}
-#endif
 	busy = 1;
 	if (kernel_thread_start(abox_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
@@ -2145,7 +2271,7 @@ hakios_exynos_abox_init(void)
 }
 
 /*
- * the USB console's "abox" (hakios.dwc3.c)
+ * ---- the USB console's "abox" (hakios.dwc3.c) ------------------------------------------------------------------------
  * Only once abox=N has been given at boot (N of 1 at least: the phone and its blocks are known). What it does:
  *   abox                     the state now: the AUD domain, ABOX's power, routing, UAIF1, RDMA0, the SysMMU; and the
  *                            amplifiers' own status registers, when their driver has registered (max98512=3)
@@ -2230,16 +2356,16 @@ console_state(void)
 		return;
 	}
 	say("abox> PLL_CON0 %#x, DIV AUDIF %#x, DIV UAIF1 %#x, MUX UAIF1 %#x; gpb1 CON %#x DAT %#x\n", rd(&cmu, CMU_PLL_CON0),
-	    rd(&cmu, CMU_DIV_AUDIF), rd(&cmu, CMU_DIV_UAIF1), rd(&cmu, CMU_MUX_UAIF1), rd(&gpio, GPIO_GPB1 + GPIO_CON),
+	    rd(&cmu, CMU_DIV_AUDIF), rd(&cmu, cmu_div_uaif), rd(&cmu, CMU_MUX_UAIF1), rd(&gpio, GPIO_GPB1 + GPIO_CON),
 	    rd(&gpio, GPIO_GPB1 + GPIO_DAT));
 	say("abox> SYSPOWER_CTRL %#x STATUS %#x, QCHANNEL_DISABLE %#x, ROUTE_CTRL0 %#x, SPUS_CTRL0 %#x CTRL1 %#x, SBANK_RDMA0 %#x\n",
 	    rd(&abox, ABOX_SYSPOWER_CTRL), rd(&abox, ABOX_SYSPOWER_STATUS), rd(&abox, ABOX_QCHANNEL_DISABLE),
 	    rd(&abox, ABOX_ROUTE_CTRL0), rd(&abox, ABOX_SPUS_CTRL0), rd(&abox, ABOX_SPUS_CTRL1), rd(&abox, ABOX_SPUS_SBANK_RDMA(0)));
 	say("abox> UAIF1 CTRL0 %#x CTRL1 %#x STATUS %#x; RDMA0 CTRL0 %#x CTRL1 %#x BUF %#x-%#x OFFSET %#x STR %#x VOL %#x "
-	    "LIMIT %#x STATUS %#x; SysMMU CTRL %#x\n", rd(&abox, ABOX_UAIF_CTRL0(1)), rd(&abox, ABOX_UAIF_CTRL1(1)),
-	    rd(&abox, ABOX_UAIF_STATUS(1)), rd(&abox, R0(RDMA_CTRL0)), rd(&abox, R0(RDMA_CTRL1)), rd(&abox, R0(RDMA_BUF_STR)),
+	    "LIMIT %#x STATUS %#x; SysMMU CTRL %#x\n", rd(&abox, ABOX_UAIF_CTRL0(uaif_idx)), rd(&abox, ABOX_UAIF_CTRL1(uaif_idx)),
+	    rd(&abox, ABOX_UAIF_STATUS(uaif_idx)), rd(&abox, R0(RDMA_CTRL0)), rd(&abox, R0(RDMA_CTRL1)), rd(&abox, R0(RDMA_BUF_STR)),
 	    rd(&abox, R0(RDMA_BUF_END)), rd(&abox, R0(RDMA_BUF_OFFSET)), rd(&abox, R0(RDMA_STR_POINT)),
-	    rd(&abox, R0(RDMA_VOL_FACTOR)), rd(&abox, R0(RDMA_SBACK_LIMIT)), rd(&abox, R0(RDMA_STATUS)), rd(&mmu, MMU_CTRL));
+	    rd(&abox, R0(RDMA_VOL_FACTOR)), rd(&abox, R0(RDMA_SBACK_LIMIT)), rd(&abox, R0(rdma_status_off)), rd(&mmu, MMU_CTRL));
 }
 
 void

@@ -217,9 +217,9 @@ struct device {
 	UInt32 output_channels, input_channels;
 	/* its clock, running while anybody does I/O */
 	unsigned running;               /* how many clients have started I/O */
-	UInt64 anchor;                  /* mach_absolute_time() when the first of them did */
-	UInt64 periods;                 /* whole timestamp periods since */
 };
+
+static UInt64 clock_anchor;     /* every device's clock: mach_absolute_time() at the run's first I/O (get_zero_time_stamp) */
 
 static struct device devices[] = {
 	{ .object = OBJECT_SPEAKER, .uid = CFSTR("Speaker"), .output = OBJECT_SPEAKER_OUTPUT, .input = OBJECT_SPEAKER_INPUT,
@@ -242,6 +242,7 @@ static struct device devices[] = {
 #define MANUFACTURER            CFSTR("redwood")
 /* how often a device says where its clock is, in frames: also the largest I/O buffer the HAL will use */
 #define TIMESTAMP_PERIOD        16384
+#define CLOCK_DOMAIN            0x686b6f73      /* 'hkos': one domain for every device of this plug-in */
 
 static AudioServerPlugInHostRef host;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -597,6 +598,12 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			WORD(d->object);
 			break;
 		case kAudioDevicePropertyClockDomain:
+			/*
+			 * One clock domain for all of ours, not 0 ("unknown"): every device here plays and records by the same clock
+			 * (clock_anchor, mach_absolute_time).
+			 */
+			WORD(CLOCK_DOMAIN);
+			break;
 		case kAudioDevicePropertyLatency:
 		case kAudioDevicePropertySafetyOffset:
 		case kAudioDevicePropertyIsHidden:
@@ -948,8 +955,9 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 	}
 	pthread_mutex_lock(&lock);
 	if (d->running++ == 0) {
-		d->anchor = mach_absolute_time();
-		d->periods = 0;
+		if (clock_anchor == 0) {
+			clock_anchor = mach_absolute_time();
+		}
 		if (d->output != 0) {
 			written = refused = 0;
 			say("hakios: audio: playing%s\n", level_start());
@@ -996,11 +1004,13 @@ get_zero_time_stamp(__unused AudioServerPlugInDriverRef driver, AudioObjectID ob
 		return kAudioHardwareBadObjectError;
 	}
 	pthread_mutex_lock(&lock);
-	while (now >= d->anchor + (UInt64)((Float64)(d->periods + 1) * ticks_per_period)) {
-		d->periods++;
+	if (clock_anchor == 0) {
+		clock_anchor = now;
 	}
-	*sample_time = (Float64)d->periods * TIMESTAMP_PERIOD;
-	*host_time = d->anchor + (UInt64)((Float64)d->periods * ticks_per_period);
+	UInt64 periods = now > clock_anchor ? (UInt64)((Float64)(now - clock_anchor) / ticks_per_period) : 0;
+
+	*sample_time = (Float64)periods * TIMESTAMP_PERIOD;
+	*host_time = clock_anchor + (UInt64)((Float64)periods * ticks_per_period);
 	*seed = 1;
 	pthread_mutex_unlock(&lock);
 	return 0;
