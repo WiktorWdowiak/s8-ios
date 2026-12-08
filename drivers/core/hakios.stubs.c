@@ -429,3 +429,7 @@ void hakios_torch_quiesce(void) {}
 void hakios_camera_init(void) {}
 void hakios_camera_quiesce(void) {}
 #endif
+
+#ifndef HAKIOS_USB_GADGET
+void hakios_usb_diag_append(__unused const char *fmt, ...) {}
+#endif

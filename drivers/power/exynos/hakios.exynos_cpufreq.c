@@ -1,8 +1,7 @@
-#define HAKIOS_SOC_FIXED
 /*
  * The Galaxy S9's CPU frequency governor: the A55s' (cpucl0) and the M3s' (cpucl1) rates moved with the load, inside
  * the limits Samsung's own kernel keeps, and lowered when the TMU says the cores are hot. Only with cpufreq_gov=1; without
- * it the fixed rates of cpufreq_lit= and cpufreq_big= stay (drivers/soc/exynos/hakios.exynos_acpm.c), as before.
+ * it the fixed rates of cpufreq_lit= and cpufreq_big= stay (drivers/core/hakios.exynos_acpm.c), as before.
  *
  * How a rate is set. A DVFS request to the APM's ACPM firmware names a domain (2 cpucl0, 3 cpucl1) and a rate in kHz,
  * nothing else (hakios_acpm_dvfs_set; Samsung's cal_dfs_set_rate -> exynos_acpm_set_rate sends the same three words).
@@ -25,7 +24,7 @@
  * So stock Android on this phone never runs the M3s above 1794000 with all four online, and above 2314000 never at all
  * (2704000, the S9's advertised top, and 2886000 are in the table and nowhere allowed). The ceiling here: for the M3s
  * the online count's limit, and by default no more than 1794000 in any case (the phone's tree's max-freq;
- * cpufreq_gov_big_max= and gov_policy=3 held there too unless ocp_guard=4's rule allows more); for the A55s 1794000 by default
+ * cpufreq_gov_big_max= may raise it as far as the online count's limit, never further); for the A55s 1794000 by default
  * (cpufreq_gov_lit_max= up to 1950000). The floors: the M3s' min-freq; the A55s' 1053000 by default, not 455000, because
  * core 0, which runs the loader's UFS service, is an A55 the scheduler does not see: its load is not counted here.
  *
@@ -82,29 +81,6 @@
  * "touch", "frames", both, or "off" -- so boosts are said once a second at most, never one line each)
  * to the loader's log (loader_log_line), which printf does not reach.
  *
- * The scion governor (gov_policy=3; hakios.scion_gov.c has its control law, EXYNOS_SCION_GOV in the SoC's table its numbers):
- * what usb-1104.log said (a second per line, 12,000 seconds of use) is that with a finger moving the M3s are at 1794000
- * already, 93% of the seconds, the busiest core 78% busy there, and that heat never moved that ceiling (78 C at most). So what
- * is left is the first moments of a gesture and what stock allows above 1794000: 2314000 with at most two M3s running. Here
- * the other two are parked (no longer recommended to the scheduler, in WFI: stock powers them off, which this kernel cannot do
- * yet, so their leakage stays and the temperature has the last word). gov_policy=2 is the same law without parking.
- * gov_policy=4 is 2 with the frames setting the M3s' touch floor (scion_pace()): the display's presenter is the one place that
- * sees a frame miss its refresh, and iOS does not report its frames' deadlines here (kernel PR 210). A frame over LATE_MS after the
- * last is late; content that moves at 30 frames a second under a finger reads as late too and takes the floor to the ceiling, for as long as the finger stays.
- * A finger coming down (hakios_exynos_cpufreq_fingers()) puts the M3s at their ceiling for 120 ms; the touch floor holds while
- * a finger is down, however still, at most 5 s after its last event. The frame floor is for frames under 50 ms apart: an idle
- * screen presents ten a second, and policy 1 held the M3s at 1261000 for them. The window is 20 ms while a boost holds.
- *
- * The numbers to compare the policies by, under any of them (gov_stat=0: none), a line after any second with something to say,
- * counted since the line before:
- *   (the log's prefix, then) stat 12 s: policy 2 | big ms 310 40 90 560 0, lit ms 900 100 | sat big 3 lit 0 of 41 | rev big 1 lit 0 | sum big
- *       140% lit 6% | raise 1 avg 410 us max 410 | top 1 avg 2 ms max 2, 0 missed | acpm 6 avg 180 us max 310 | fingers 420 ms | few 0 ms | cooled 0
- * "big ms": time below 1261 MHz, below 1469, below 1794, at 1794, above it; "lit ms": at 1053 MHz or below, above. "sat": windows
- * with a core 90% busy or more while the cluster was below its ceiling, of all windows (the governor behind the load).
- * "rev": rates raised within 300 ms of falling. "sum": the cores' busy shares added up (a thread moving among the cores shows
- * less on the busiest than it needs). "raise": from a gesture's first event to the M3s at its floor; "top": to their ceiling
- * ("missed": not within a second). "acpm": time in each change's requests. "fingers": time with a finger down. "few": with M3s parked. "cooled": thermal ceiling moves.
- *
  * Status: the load governor run on the phone (ACPM takes the requests, the measured MHz match them, the temperatures are
  * read), with the touch and frame boosts, the 60% target and the five down windows (kernel PR 158): the S9's default,
  * cpufreq_gov=1.
@@ -113,7 +89,7 @@
  *   cpufreq_gov=1            run it (0, or none: the fixed rates of cpufreq_lit= and cpufreq_big=)
  *   cpufreq_gov_ms=<ms>      the load window (20 to 200; 40)
  *   cpufreq_gov_log=<s>      a summary line this often (0: none; 1)
- *   cpufreq_gov_lit_max=<kHz>, cpufreq_gov_big_max=<kHz>   the ceilings (at most 1950000; the M3s 1794000 below ocp_guard=4)
+ *   cpufreq_gov_lit_max=<kHz>, cpufreq_gov_big_max=<kHz>   the ceilings (at most 1950000 and the online count's limit)
  *   cpufreq_gov_lit_min=<kHz>, cpufreq_gov_big_min=<kHz>   the floors (at least 455000 and 650000)
  *   gov_boost_big=<kHz>      the M3s' floor while touched (1469000; 0: no touch boost for them)
  *   gov_boost_lit=<kHz>      the A55s' floor while touched (1690000; 0: none)
@@ -122,16 +98,6 @@
  *   gov_frame_ms=<ms>        a frame this recent keeps the frame boost on (100; 20 to 1000)
  *   gov_target=<percent>     the busiest core's share wanted at the new rate (60; 30 to 95)
  *   gov_down=<windows>       windows in a row that want less before the rate comes down (5; 1 to 50)
- *   gov_wake=1               a finger coming down asks for the GPU's frame floor at once, before the first frame needs it (off)
- *   gov_policy=<n>           1 the policy above; 3 the scion governor; 2 scion without parking; 4 that with frame pacing (1 for now)
- *   gov_stat=<n>             the line of numbers to compare by (1; 0: none)
- *   ocp_guard=<n>            the over-current guard, NOT run on a phone (docs/ios27/OCP.md; 0, the default: off)
- *                            1 observe, 2 and the OCP block's registers read, 3 stage one (armed, the M3s still at
- *                            1794000 at most), 4 stage two (refuses: no M3 can be taken offline yet)
- *   ocp_guard_flags=1        with ocp_guard: also the S2MPS18's INT5 read each second (BUCK2 at its current limit)
- *   cpufreq_ocp=1            the PMIC's CPU over-current warning on, and with it Samsung's star2lte limits for the M3s:
- *                            1924000 with three or four online, 2314000 with one or two (see big_online_limit()'s OCP note)
- *   cpufreq_gov_big_oc=<kHz> with cpufreq_ocp=1: the M3s' ceiling whatever the number online, past Samsung (at most 2704000)
  *
  * Sources (Samsung's kernel for the S9, Scion-Project/android_kernel_samsung_exynos9810, lineage-24.0 at e5906667068e,
  * and Silicium's Resources/DTBs/starlte.dts, the phone's own tree): arch/arm64/boot/dts/exynos/
@@ -151,10 +117,8 @@
 #include <mach/mach_types.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #include <sys/hakios.exynos_acpm.h>
-#include <sys/hakios.exynos_soc.h>
-#include <sys/hakios.scion_gov.h>
-#include "hakios.exynos_cpufreq_ceiling.h"
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/sysctl.h>
@@ -165,9 +129,6 @@ extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
 extern int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
 /* the TMU driver's last reading of a zone (0 BIG, 1 LITTLE), millidegrees; -273000 before one or without the driver */
 extern int32_t hakios_exynos_tmu_zone_mc(unsigned zone);
-extern uint64_t hakios_exynos_tmu_age_ms(void);       /* since its last reading */
-extern int32_t hakios_exynos_tmu_zone_now_mc(unsigned zone);
-extern void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
 extern void *cpu_to_processor(int cpu);
 extern void *thread_bind(void *processor);
 extern int thread_block(void *continuation);
@@ -181,17 +142,11 @@ extern kern_return_t thread_wakeup_prim(event_t event, boolean_t one_thread, wai
 #define SATURATED       90      /* percent: a core this busy goes at least to its cluster's touch-boost rate at once */
 #define NOT_READ_MC     (-273000)
 #define HOT_CUT_MC      96000   /* BIG's hotplug_out_threshold: the cluster to its lowest level */
+static int32_t hot_cut_mc = HOT_CUT_MC;
 #define HYSTERESIS_MC   5000
 #define NO_TEMP_BIG_MAX 1794000 /* without temperatures, the M3s no faster than this */
 #define ANSWERS_LOGGED  8       /* changes whose APM answer is logged, per cluster */
 #define SPIN_LOOPS      8192    /* measure_mhz(): 32 additions each, 262144 cycles (0.1 to 0.6 ms) */
-#define BOUNCE_MS       300     /* a rate raised within this of falling has bounced */
-#define RES_BUCKETS     5
-#define BURST_MS        120     /* the M3s at their ceiling after a finger comes down */
-#define HOLD_MS         5000    /* a finger held still keeps the touch floor this long after its last event */
-#define BOOST_WINDOW_MS 20      /* the load window while a boost holds */
-#define LATE_MS         25      /* one and a half refreshes at 60 Hz */
-#define MOVING_MS       50      /* frames closer than this are moving something */
 
 static int say(const char *format, ...) __printflike(1, 2);
 
@@ -225,24 +180,13 @@ static struct cluster {
 	uint32_t cur;                   /* kHz, as read back, or as asked when the APM says 0 */
 	bool asked;                     /* cur is the rate asked for: the APM's FREQ_GET said 0 */
 	uint32_t measured;              /* MHz, measure_mhz()'s last (0: not measured) */
-	uint32_t load, online, low_windows;
+	uint32_t load, online, active_cores, low_windows;
 	uint32_t load_sum, windows;     /* this second's */
 	uint32_t lowest;                /* the slowest level at or above the device tree's min-freq: as low as the heat takes it */
 	uint32_t changes, errors;
 	int32_t temp_mc;
 	uint32_t touch_khz, frame_khz;  /* the boosts' floors (0: none), before the ceiling clamps them */
 	uint32_t boost_floor;           /* the last boost_floor() (kHz; 0: no boost on) */
-	/* scion */
-	uint32_t scion_touch, scion_safe;       /* the touch floor, the rate with no temperature to trust */
-	bool burst;                     /* to the ceiling when a finger comes down */
-	struct scion_rate rate;
-	/* the numbers to compare by, under any policy (the stat line) */
-	uint32_t res_khz[RES_BUCKETS - 1]; /* the buckets' upper ends */
-	uint64_t res[RES_BUCKETS], rate_since; /* time at each, since the last change or line */
-	uint64_t last_down;
-	uint32_t sat, stat_windows, reversals, sum_now, cooled;
-	uint32_t core_load[SCION_BIG_CORES];    /* the window's, busiest first */
-	uint64_t sum_sum;
 } clusters[2];
 
 static const uint32_t lit_dt[] = {
@@ -252,46 +196,29 @@ static const uint32_t big_dt[] = {
 	2886000, 2860000, 2704000, 2652000, 2496000, 2314000, 2106000, 2002000, 1924000, 1794000, 1690000, 1586000, 1469000,
 	1261000, 1170000, 1066000, 962000, 858000, 741000, 650000, 598000,
 };
+static const uint32_t lit_8895_dt[] = {
+	1690000, 1456000, 1248000, 1066000, 949000, 832000, 715000, 598000, 455000,
+};
+static const uint32_t big_8895_dt[] = {
+	2314000, 2210000, 2106000, 1950000, 1807000, 1690000, 1560000, 1456000, 1261000, 1170000, 1066000, 962000, 858000, 741000,
+};
 
 static uint32_t window_ms = 40, log_seconds = 1, target_load = TARGET_LOAD, down_windows = DOWN_WINDOWS;
+static bool gov_is_8895;
+static bool gov_display_asleep;
 
 /*
  * The boosts (see the head). The stamps and counts are written by the touch screen's thread and the display's presenter,
  * read by this file's thread: plain 64- and 32-bit atomics, no lock. boost_event is what the thread waits on.
  */
-static uint32_t boost_ms = 300, frame_ms = 100;
+static uint32_t boost_ms = 200, frame_ms = 100;
 static uint64_t boost_span, frame_span;         /* the same in mach_absolute_time units */
-static uint32_t frames_late, frames_on_time;    /* scion_pace()'s, since the last window */
-static uint64_t late_span;
-static uint64_t frame_gap, moving_span;         /* the last two frames apart; scion's frame floor is for frames closer than moving_span */
-static uint64_t touch_last, frame_last;         /* the last finger event's and frame's time (0: none yet) */
+static uint64_t touch_last, frame_last, frame_prev; /* the last finger event's and frame's time (0: none yet) */
+static uint64_t frame_gap_max;                  /* max gap between frames to treat as motion (>=18 fps on 8895) */
 static uint32_t touch_count, frame_count;       /* this second's, for the summary */
 static uint32_t boost_raises;                   /* this second's: times a boost raised a cluster's rate */
 static bool gov_running;
 static int boost_event;
-
-/* the policy (see the head): written by the boot-arg and kern.hakios.gov_policy, read by this file's thread */
-static uint32_t gov_policy = 1;
-static uint32_t gov_stat = 1;
-static uint64_t burst_span, hold_span;
-static uint32_t big_cores = SCION_BIG_CORES;    /* the M3s the scheduler may use */
-static struct scion_park park;
-static struct scion_pace pace;
-static uint32_t gov_wake;
-static enum scion_state dev_state = SCION_STATIC;
-static uint64_t dev_since, dev_ms[SCION_STATES];
-static uint64_t few_since, few_time;
-static const struct scion_soc scion_soc = EXYNOS_SCION_GOV;
-static uint32_t fingers;                        /* how many are down (hakios_exynos_cpufreq_fingers()) */
-static uint64_t finger_edge;                    /* when one last came down */
-static uint64_t ramp_began;                     /* a gesture's first event, until the M3s reach their ceiling or a second passes */
-static bool ramp_raised;
-static uint64_t finger_since;                   /* since when a finger is down (0: none), for the stat line */
-static uint64_t finger_time;
-static struct {
-	uint32_t raise_n, top_n, top_missed, acpm_n;
-	uint64_t raise_sum, raise_max, top_sum, top_max, acpm_sum, acpm_max;
-} nums;
 
 static bool
 boost_on(uint64_t last, uint64_t span, uint64_t now)
@@ -312,42 +239,6 @@ hakios_exynos_cpufreq_touch(void)
 	before = __atomic_exchange_n(&touch_last, now, __ATOMIC_RELEASE);
 	__atomic_fetch_add(&touch_count, 1, __ATOMIC_RELAXED);
 	if (!boost_on(before, boost_span, now)) {
-		__atomic_store_n(&ramp_began, now, __ATOMIC_RELEASE);
-		(void)thread_wakeup_prim((event_t)&boost_event, FALSE, THREAD_AWAKENED);
-	}
-}
-
-/*
- * How many fingers are down now, after the touch screen's thread has changed it (hakios.s6sy761.c; all up when it gives up on
- * the bus). One coming down wakes this file's thread even with the touch boost on: the burst is new. No wait, no lock.
- */
-extern void hakios_mali_frame(void);
-
-void
-hakios_exynos_cpufreq_fingers(uint32_t down)
-{
-	uint32_t before;
-	uint64_t now;
-
-	if (!__atomic_load_n(&gov_running, __ATOMIC_ACQUIRE) || boost_span == 0) {
-		return;
-	}
-	now = mach_absolute_time();
-	before = __atomic_exchange_n(&fingers, down, __ATOMIC_RELEASE);
-	if (before == 0 && down != 0) {
-		if (gov_wake) {
-			hakios_mali_frame();
-		}
-		__atomic_store_n(&finger_since, now, __ATOMIC_RELEASE);
-	} else if (before != 0 && down == 0) {
-		uint64_t since = __atomic_exchange_n(&finger_since, 0, __ATOMIC_ACQ_REL);
-
-		if (since != 0) {
-			__atomic_fetch_add(&finger_time, now - since, __ATOMIC_RELAXED);
-		}
-	}
-	if (down > before) {
-		__atomic_store_n(&finger_edge, now, __ATOMIC_RELEASE);
 		(void)thread_wakeup_prim((event_t)&boost_event, FALSE, THREAD_AWAKENED);
 	}
 }
@@ -362,13 +253,24 @@ hakios_exynos_cpufreq_frame(void)
 		return;
 	}
 	now = mach_absolute_time();
-	before = __atomic_exchange_n(&frame_last, now, __ATOMIC_RELEASE);
-	__atomic_store_n(&frame_gap, now - before, __ATOMIC_RELAXED);
-	if (now - before <= moving_span) {
-		__atomic_fetch_add(now - before > late_span ? &frames_late : &frames_on_time, 1, __ATOMIC_RELAXED);
-	}
 	__atomic_fetch_add(&frame_count, 1, __ATOMIC_RELAXED);
+	if (gov_is_8895 && frame_gap_max != 0) {
+		uint64_t prev = __atomic_exchange_n(&frame_prev, now, __ATOMIC_ACQ_REL);
+		if (prev == 0 || now - prev > frame_gap_max) {
+			return;
+		}
+	}
+	before = __atomic_exchange_n(&frame_last, now, __ATOMIC_RELEASE);
 	if (!boost_on(before, frame_span, now)) {
+		(void)thread_wakeup_prim((event_t)&boost_event, FALSE, THREAD_AWAKENED);
+	}
+}
+
+void
+hakios_exynos_cpufreq_display(bool asleep)
+{
+	__atomic_store_n(&gov_display_asleep, asleep, __ATOMIC_RELEASE);
+	if (__atomic_load_n(&gov_running, __ATOMIC_ACQUIRE)) {
 		(void)thread_wakeup_prim((event_t)&boost_event, FALSE, THREAD_AWAKENED);
 	}
 }
@@ -401,25 +303,7 @@ frame_big_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused
 SYSCTL_PROC(_kern_hakios, OID_AUTO, gov_frame_big, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
     frame_big_sysctl, "I", "the M3s' floor while frames come, kHz (gov_frame_big=; 0: none)");
 
-/* kern.hakios.gov_policy: gov_policy=, changed while the system runs (the USB console's "sysctl kern.hakios.gov_policy=N") */
-static int
-policy_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
-{
-	int value = (int)gov_policy, error;
-
-	error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
-	if (error != 0 || req->newptr == 0) {
-		return error;
-	}
-	if (value < 1 || value > 4) {
-		return EINVAL;
-	}
-	gov_policy = (uint32_t)value;
-	say("cpufreq_gov: policy %d now (kern.hakios.gov_policy)\n", value);
-	return 0;
-}
-SYSCTL_PROC(_kern_hakios, OID_AUTO, gov_policy, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
-    policy_sysctl, "I", "the governor's policy: 1 as first, 3 scion, 2 scion without parking, 4 that with frame pacing (gov_policy=)");
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 static uint64_t idle_before[MAX_CPUS];
 static bool ever_idle[MAX_CPUS];
@@ -434,175 +318,7 @@ ever_idle_cpu(unsigned int i)
 static uint32_t
 big_online_limit(uint32_t online)
 {
-	return online <= 2 ? 2314000 : 1794000;
-}
-
-/*
- * OCP (cpufreq_ocp=1; off by default). Samsung's kernel lets the M3s past 1794000 only while its OCP driver runs
- * (drivers/soc/samsung/exynos-ocp.c of Samsung's S9 kernel; read in the Apollo tree): the S2MPS18's over-current warning
- * for the CPU rail enabled (drivers/regulator/s2mps18.c: OCP_WARN1, 0xD3, = en << 7 | reset << 6 | level, from the PMIC
- * node's cpu_ocp_warn_en 1, cpu_ocp_warn_reset 0, cpu_ocp_warn_lv 0: 0x80), on which the M3s throttle themselves in
- * hardware when the rail's current nears its limit; the OCP controller told the DVFS level before each change (OCPINTCTL,
- * S3_0_C15_C12_5, [9:4] IRP = 2 x rate / min-freq - 2: exynos_ocp_irq_work()); and a throttle seen (OCPTHROTTCTL,
- * S3_0_C15_C12_7, bit 27 OCPTHROTTERRA) taking a level off the M3s' ceiling (down-step 1) until it is released. Without it,
- * control_ocp_operation(false) clips the M3s to max-freq-wo-ocp, 1794000 (exynos9810-star2lte_kor_26.dts, exynos-ocp node):
- * the ceiling this file has always kept. With it, the star2lte's own limits from the same tree: hotplug_governor dual_freq
- * 0x234f10 = 2314000 for one or two M3s, triple_freq and quad_freq 0x1d5ba0 = 1924000 for three or four; cpufreq domain@1
- * max-freq and policy-max 0x1d5ba0 = 1924000 (the eur_open tree has the same).
- * The flag is polled once a second, and the IRP written before a change of the M3s' rate that changes it, on an M3: the
- * thread bound to one as measure_mhz() does, interrupts off. The registers are the M3's own (an A55 has none: an undefined
- * instruction), so MIDR_EL1's implementer is checked first (0x53, Samsung). A throttle lowers the ceiling one level under
- * the rate; it is released after a second without one (Samsung: release-duration 15 ms, once the cluster's load is under
- * release-threshold 50%; polled here, so longer).
- * cpufreq_gov_big_oc=<kHz> (only with the OCP warning on): past Samsung's limits -- that ceiling whatever the number of M3s
- * online, at most 2704000 (the S9's advertised top: Samsung's for a single M3; 2704000/1156250 uV in the APM's table). The
- * thermal ceilings, the 96 C cut and the OCP throttle still apply. The user's choice, not Samsung's.
- */
-#define OCP_PMIC_WARN1  0xD3            /* S2MPS18_PMIC_REG_OCP_WARN1 (CPU) */
-#define OCP_PMIC_WARN2  0xD4            /* S2MPS18_PMIC_REG_OCP_WARN2 (GPU; read and logged only) */
-#define OCP_WARN_CPU    0x80            /* en 1 << 7, reset 0 << 6, level 0 (the star2lte's PMIC node) */
-#define OCP_WO_KHZ      1794000         /* max-freq-wo-ocp */
-#define OCP_DUAL_KHZ    2314000         /* hotplug_governor dual_freq */
-#define OCP_QUAD_KHZ    1924000         /* triple_freq, quad_freq, domain@1 max-freq/policy-max */
-#define OCP_OC_MOST     2704000
-#define OCP_MIN_KHZ     650000          /* domain@1 min-freq 0x9eb10: exynos_ocp_irq_work()'s min_freq */
-#define OCP_IRP_MASK    0x3full
-#define OCP_IRP_SHIFT   4
-#define OCP_ERRA_BIT    (1ull << 27)
-
-static bool ocp_on;                     /* the PMIC's CPU OCP warning on, as read back */
-/*
- * cpufreq_ocp_regs=1: also the M3s' own OCP registers (OCPTHROTTCTL, GCUCTL, OCPINTCTL: exynos-ocp.c reads them at EL1
- * under Linux). Off by default: here the first access never came back (builds 14-19: the governor's thread stopped at
- * its first rate change, no "ocp: on cpu" line and no summaries after it, the M3s left at their start rate on every
- * core -- 105 C at boot, and the resets of builds 14-15 with 2704000 on all four). The PMIC's OCP warning alone is
- * what Samsung's limits with OCP stand on; the registers only took a level off after a hardware throttle.
- */
-static uint32_t ocp_regs;
-static uint32_t big_oc;                 /* cpufreq_gov_big_oc= (kHz; 0: Samsung's limits) */
-/*
- * The M3s' limit by how many of them are busy (with OCP on): Samsung's hotplug governor takes M3s offline under a light
- * load and allows the CAL's top with one online (exynos-hotplug_governor.c), dual_freq 2314000 with two, triple/quad_freq
- * 1924000 with three or four (exynos9810-star2lte_kor_26.dts hotplug_governor). Nothing here takes an M3 offline: an
- * idle M3 is power-gated in WFI, which is what the rule is about, so the count is of the M3s busy in the last window
- * (BUSY_PCT and over). An M3 that wakes inside the window is caught by the next one (and by the OCP throttle, and the
- * thermal ceilings, meanwhile). cpufreq_gov_big_single/_dual/_quad=<kHz> (with cpufreq_ocp=1): each count's ceiling,
- * at most OCP_OC_MOST and the APM's own levels (2704000, 2314000, 2106000 ... in its table, each with its voltage).
- */
-#define BUSY_PCT        30
-static uint32_t big_single = OCP_OC_MOST, big_dual = 2314000, big_quad = 1924000;
-static uint32_t ocp_clip;               /* kHz: the ceiling after a throttle (0: none) */
-static uint32_t ocp_hits, ocp_irp = ~0u;
-static bool ocp_regs_said;
-
-struct ocp_m3 {
-	uint64_t midr, thrott, gcu, intctl;
-	uint32_t irp;
-	bool write_irp, take_hit, hit, m3;
-};
-
-/* the M3s' ceiling with the OCP warning on, for this many M3s (see above) */
-static uint32_t
-ocp_big_limit(uint32_t online)
-{
-	if (big_oc != 0) {
-		return big_oc;
-	}
-	return online <= 1 ? big_single : online == 2 ? big_dual : big_quad;
-}
-
-/* on an M3, interrupts off: its OCP registers read, the throttle flag taken, the IRP written, as asked */
-static void
-ocp_m3_regs(struct ocp_m3 *r)
-{
-	uint64_t v;
-
-	__asm__ volatile ("mrs %0, MIDR_EL1" : "=r" (r->midr));
-	r->m3 = ((r->midr >> 24) & 0xff) == 0x53;
-	if (!r->m3) {
-		return;
-	}
-	__asm__ volatile ("mrs %0, S3_0_C15_C12_7" : "=r" (r->thrott));
-	__asm__ volatile ("mrs %0, S3_1_C15_C11_0" : "=r" (r->gcu));
-	__asm__ volatile ("mrs %0, S3_0_C15_C12_5" : "=r" (r->intctl));
-	r->hit = (r->thrott & OCP_ERRA_BIT) != 0;
-	if (r->take_hit && r->hit) {
-		v = r->thrott & ~OCP_ERRA_BIT;
-		__asm__ volatile ("msr S3_0_C15_C12_7, %0\n isb" : : "r" (v) : "memory");
-	}
-	if (r->write_irp) {
-		v = (r->intctl & ~(OCP_IRP_MASK << OCP_IRP_SHIFT)) | ((uint64_t)r->irp << OCP_IRP_SHIFT);
-		__asm__ volatile ("msr S3_0_C15_C12_5, %0\n isb" : : "r" (v) : "memory");
-	}
-}
-
-/* ocp_m3_regs() on the first M3 the scheduler has (measure_mhz()'s way); false when there is none or it is no M3 */
-static bool
-ocp_on_m3(struct ocp_m3 *r)
-{
-	const ml_topology_info_t *topology = ml_get_topology_info();
-	boolean_t enabled;
-	int cpu = -1;
-
-	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
-		if (((topology->cpus[i].phys_id >> 8) & 0xff) == clusters[1].affinity && ever_idle_cpu(i)) {
-			cpu = (int)topology->cpus[i].cpu_id;
-			break;
-		}
-	}
-	if (ocp_regs == 0 || cpu < 0 || cpu_to_processor(cpu) == NULL) {
-		return false;
-	}
-	(void)thread_bind(cpu_to_processor(cpu));
-	(void)thread_block(NULL);
-	enabled = ml_set_interrupts_enabled(FALSE);
-	ocp_m3_regs(r);
-	(void)ml_set_interrupts_enabled(enabled);
-	(void)thread_bind(NULL);
-	if (r->m3 && !ocp_regs_said) {
-		ocp_regs_said = true;
-		say("cpufreq_gov: ocp: on cpu %d (MIDR %#llx): OCPTHROTTCTL %#llx, GCUCTL %#llx, OCPINTCTL %#llx (IRP %llu)\n", cpu,
-		    r->midr, r->thrott, r->gcu, r->intctl, (r->intctl >> OCP_IRP_SHIFT) & OCP_IRP_MASK);
-	} else if (!r->m3 && !ocp_regs_said) {
-		ocp_regs_said = true;
-		say("cpufreq_gov: ocp: cpu %d is no M3 (MIDR %#llx): its registers left alone\n", cpu, r->midr);
-	}
-	return r->m3;
-}
-
-/* before the M3s go to khz: the OCP controller told the level (exynos_ocp_irq_work()), when it changes */
-static void
-ocp_level(uint32_t khz)
-{
-	uint32_t irp = khz * 2 / OCP_MIN_KHZ;
-	struct ocp_m3 r = { .write_irp = true };
-
-	irp = irp >= 2 ? irp - 2 : 0;
-	irp = MIN(irp, (uint32_t)OCP_IRP_MASK);
-	if (!ocp_on || irp == ocp_irp) {
-		return;
-	}
-	r.irp = irp;
-	if (ocp_on_m3(&r)) {
-		ocp_irp = irp;
-	}
-}
-
-/* the PMIC's CPU OCP warning on (cpufreq_ocp=1): true when it reads back on */
-static bool
-ocp_pmic(void)
-{
-	uint8_t cpu = 0, gpu = 0, back = 0;
-	int e1 = hakios_acpm_pmic_read(HAKIOS_ACPM_PMIC_PMIC, OCP_PMIC_WARN1, &cpu);
-	int e2 = hakios_acpm_pmic_read(HAKIOS_ACPM_PMIC_PMIC, OCP_PMIC_WARN2, &gpu);
-	int e3 = hakios_acpm_pmic_write(HAKIOS_ACPM_PMIC_PMIC, OCP_PMIC_WARN1, OCP_WARN_CPU);
-	int e4 = hakios_acpm_pmic_read(HAKIOS_ACPM_PMIC_PMIC, OCP_PMIC_WARN1, &back);
-	bool on = e3 == 0 && e4 == 0 && (back & OCP_WARN_CPU) != 0;
-
-	say("cpufreq_gov: ocp: the S2MPS18's OCP_WARN1 (CPU) %#x (%d), OCP_WARN2 (GPU) %#x (%d) as found; OCP_WARN1 = %#x (%d), "
-	    "read back %#x (%d): %s\n", cpu, e1, gpu, e2, OCP_WARN_CPU, e3, back, e4,
-	    on ? "the M3s' limits are Samsung's with OCP" : "not on: the M3s stay at 1794000 at most");
-	return on;
+	return online <= 2 ? 2314000 : (gov_is_8895 ? 1950000 : 1794000);
 }
 
 /* the slowest level at or above khz (the fastest when none is) */
@@ -629,655 +345,21 @@ level_at_most(const struct cluster *c, uint32_t khz)
 	return c->n - 1;
 }
 
-/* the zone's temperature, to be trusted (a scion policy's fall-back to the safe rate: the TMU driver has stopped, or reads nonsense) */
-static bool
-temp_fresh(const struct cluster *c)
-{
-	return scion_temp_ok(hakios_exynos_tmu_zone_mc(c->tmu_zone), hakios_exynos_tmu_age_ms());
-}
-
-/* how many M3s were busy (BUSY_PCT and over) in the last window; at least one */
-static uint32_t
-big_busy(const struct cluster *c)
-{
-	uint32_t n = 0;
-
-	for (uint32_t i = 0; i < SCION_BIG_CORES && i < c->online; i++) {
-		n += c->core_load[i] >= BUSY_PCT ? 1 : 0;
-	}
-	return n == 0 ? 1 : n;
-}
-
-
-/* the over-current guard's ties to this tree: the PMIC through hakios.exynos_acpm.c, SPIs through osfmk/arm64/gic_v3_irq.c */
-extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
-extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
-#define OCPG_PMIC_READ(reg, v)  hakios_acpm_pmic_read(HAKIOS_ACPM_PMIC_PMIC, (reg), (v))
-#define OCPG_SPI_ATTACH         gic_v3_spi_attach
-#define OCPG_CPU_CLUSTER(cpu)   (((cpu)->phys_id >> 8) & 0xff)
-
-/*
- * The over-current guard (ocp_guard=N; off by default, NOT run on a phone). docs/ios27/OCP.md (scion-kernel) has the facts,
- * the design and the phone tests; in short:
- *
- * Samsung's kernel runs the M3s above 1794000 (max-freq-wo-ocp, the exynos-ocp node of exynos9810-starlte_eur_open_26.dts)
- * only while three things hold: its OCP driver runs (drivers/soc/samsung/exynos-ocp.c), the S2MPS18's CPU over-current
- * warning is on (drivers/regulator/s2mps18.c writes OCP_WARN1, 0xD3, = 0x80 at every boot from the PMIC node's
- * cpu_ocp_warn_en/reset/lv 1/0/0), and the hotplug governor has taken the other M3s offline (exynos-hotplug_governor.c:
- * a core counts toward the limit until CPU_DEAD, after PSCI CPU_OFF; 2314000 for one or two, 1794000 for three or four).
- * The OCP block is the M3 cluster's own, reached only through implementation-defined system registers on an M3 (the
- * driver uses the first, cpu 4): OCPTHROTTCTL S3_0_C15_C12_7 (bit 27 OCPTHROTTERRA: a throttle event; written 0 to
- * clear), GCUCTL S3_1_C15_C11_0 (bit 24 OCPTHROTTERRAEN: its interrupt), OCPINTCTL S3_0_C15_C12_5 ([9:4] IRP, set before
- * every rate change to 2 x rate / min-freq - 2, at most 63), and two the driver names and never touches,
- * OCPTHROTTCNTA S3_0_C15_C14_4 and OCPTIDEPBOTTHRESH S3_0_C15_C15_1 (their values are the firmware's). Its interrupt is SPI
- * 181 (INTID 213), rising edge. On it the driver turns the interrupt off, and when the flag is set clears it and lowers
- * the M3s' ceiling one level under the last ceiling (down-step 1), turns the interrupt back on, and 15 ms later
- * (release-duration) releases the ceiling at once if the M3s' summed load is under 50% of the four cores' capacity
- * (release-mode 1, release-threshold 50), else looks again 15 ms later.
- *
- * Here, by level (each includes the ones under it):
- *   1  observe: the PMIC's OCP_WARN1/OCP_WARN2 read (never written), the M3s' power status read from the PMU each
- *      second, SPI 213 attached and counted, and the interrupt path tested once by pending SPI 213 at the GIC by
- *      software. No M3 register is touched. The M3s' ceiling is held at 1794000 whatever else is asked (gov_policy=3,
- *      cpufreq_gov_big_max=), as it is without the guard: hakios.exynos_cpufreq_ceiling.h is the rule for every option.
- *   2  probe: the OCP block's five registers read once on cpu 4, and its flag read with each interrupt and once a
- *      second; nothing written. (On an S9+ under iOS 16.5 the governor's thread never came back from this read: kernel
- *      commit dab99986. Here it runs on a thread of its own, so the governor keeps the heat in hand if it does not.)
- *   3  stage one: armed as Samsung's driver runs it, the ceiling still 1794000: IRP kept to the rate, the interrupt
- *      handled with Samsung's step down and release, the interrupt path tested at arming and every minute, the flag
- *      polled each second (set with no interrupt behind it: the path is dead), the enable bit and the PMIC's warning
- *      read back. Any failure latches "dead" for the boot.
- *   4  stage two: rates above 1794000 (2314000 at most, the dual_freq) only while stage one is armed and alive, no
- *      more M3s are on than Samsung allows for the rate (powered off by CPU_OFF, the PMU saying so), and the big
- *      zone is under 83 C. This kernel cannot take an M3 offline yet (SweetCPU::haltCPU, starting an M3 again after
- *      CPU_OFF failed on the S9+'s mainline port), so ocpg_m3s_off() is 0 and stage two never raises the ceiling: it
- *      says why, once a change.
- * ocp_guard_flags=1: also the S2MPS18's INT5 read once a second (bit 1 OCPB2: BUCK2, vdd_cpucl1, hit its current limit).
- * Reading INT5 clears it, as Samsung's PMIC interrupt thread does; nothing else of this tree reads it.
- */
-#define OCPG_INTID              (181u + 32u)    /* exynos-ocp interrupts = <0 181 0> */
-#define OCPG_GICD_PA            0x10101000ul    /* the GIC-400's distributor (interrupt-controller@10100000) */
-#define OCPG_PMU_CL1_PA         0x14062000ul    /* PMU + 0x2000: CLUSTER1_CPUn_STATUS at +0x4 + 8n */
-#define OCPG_WARN1              0xD3u           /* S2MPS18_PMIC_REG_OCP_WARN1 (CPU) */
-#define OCPG_WARN2              0xD4u           /* (GPU) */
-#define OCPG_INT5               0x04u           /* S2MPS18_PMIC_REG_INT5: OCPB1..8 */
-#define OCPG_WARN_EN            0x80u           /* S2MPS18_OCP_WARN_EN_SHIFT 7 */
-#define OCPG_WO_KHZ             1794000u        /* max-freq-wo-ocp */
-#define OCPG_MIN_KHZ            650000u         /* domain@1 min-freq: the driver's min_freq */
-#define OCPG_RELEASE_MS         15u             /* release-duration */
-#define OCPG_RELEASE_SUM        200u            /* release-threshold 50% of four cores: summed busy percent */
-#define OCPG_ERRA               (1ull << 27)    /* OCPTHROTTCTL OCPTHROTTERRA */
-#define OCPG_ERRAEN             (1ull << 24)    /* GCUCTL OCPTHROTTERRAEN */
-#define OCPG_IRP_SHIFT          4
-#define OCPG_IRP_MASK           0x3full
-#define OCPG_TEST_MS            100u            /* a pended interrupt must reach the handler within this */
-#define OCPG_LATE_MS            50u             /* the flag polled set with no interrupt this recent: the path is dead */
-
-static uint32_t ocpg_mode, ocpg_flags;
-static vm_offset_t ocpg_gicd, ocpg_pmu;
-static int ocpg_event;                          /* the guard's thread waits on it */
-static uint32_t ocpg_spi_count;                 /* the handler's, interrupt context */
-static uint64_t ocpg_spi_last;
-static uint32_t ocpg_irp_want = ~0u, ocpg_irp_done = ~0u;
-static uint32_t ocpg_clip;                      /* kHz: the ceiling after a throttle (0: none) */
-static uint32_t ocpg_seen_ceiling = OCPG_WO_KHZ; /* the M3s' ceiling before the clip, as the governor last worked it out */
-static bool ocpg_kick;                          /* the governor to decide again now */
-static uint64_t ocpg_beat;                      /* the guard's thread last ran (mach time) */
-static int ocpg_cpu = -1;                       /* the M3 it runs on */
-static struct {
-	bool attached, regs_read, armed, dead, pmic_on, test_ok;
-	uint8_t warn1, warn2;
-	uint64_t thrott, gcu, intctl, cnta, bott;
-	uint32_t interrupts, tests, trips, flag_polled, releases, buck2_ocp;
-	uint32_t pmu_status[4];
-	uint32_t two_said;                      /* stage two's last reason said (0: none yet) */
-	const char *dead_why;
-} ocpg;
-
-static inline uint64_t ocpg_ms_to_abs(uint64_t ms)
-{
-	uint64_t abs;
-
-	nanoseconds_to_absolutetime(ms * NSEC_PER_MSEC, &abs);
-	return abs;
-}
-
-/* the M3's OCP registers: on an M3 only (an A55 has none), from the guard's thread bound to cpu 4 */
-static inline uint64_t ocpg_rd_thrott(void) { uint64_t v; __asm__ volatile ("mrs %0, S3_0_C15_C12_7" : "=r" (v)); return v; }
-static inline uint64_t ocpg_rd_gcu(void) { uint64_t v; __asm__ volatile ("mrs %0, S3_1_C15_C11_0" : "=r" (v)); return v; }
-static inline uint64_t ocpg_rd_intctl(void) { uint64_t v; __asm__ volatile ("mrs %0, S3_0_C15_C12_5" : "=r" (v)); return v; }
-static inline uint64_t ocpg_rd_cnta(void) { uint64_t v; __asm__ volatile ("mrs %0, S3_0_C15_C14_4" : "=r" (v)); return v; }
-static inline uint64_t ocpg_rd_bott(void) { uint64_t v; __asm__ volatile ("mrs %0, S3_0_C15_C15_1" : "=r" (v)); return v; }
-static inline void ocpg_wr_thrott(uint64_t v) { __asm__ volatile ("msr S3_0_C15_C12_7, %0\n isb" : : "r" (v) : "memory"); }
-static inline void ocpg_wr_gcu(uint64_t v) { __asm__ volatile ("msr S3_1_C15_C11_0, %0\n isb" : : "r" (v) : "memory"); }
-static inline void ocpg_wr_intctl(uint64_t v) { __asm__ volatile ("msr S3_0_C15_C12_5, %0\n isb" : : "r" (v) : "memory"); }
-
-/* exynos_ocp_irq_work()'s IRP for a rate */
-static uint32_t
-ocpg_irp(uint32_t khz)
-{
-	uint32_t irp = (uint32_t)((uint64_t)khz * 2 / OCPG_MIN_KHZ);
-
-	irp = irp >= 2 ? irp - 2 : 0;
-	return MIN(irp, (uint32_t)OCPG_IRP_MASK);
-}
-
-/* SPI 213, interrupt context on the boot processor: counted, the thread woken; the M3's registers are read on the M3 */
-static void
-ocpg_interrupt(void *context __unused, uint32_t intid __unused)
-{
-	__atomic_store_n(&ocpg_spi_last, mach_absolute_time(), __ATOMIC_RELEASE);
-	__atomic_fetch_add(&ocpg_spi_count, 1, __ATOMIC_ACQ_REL);
-	(void)thread_wakeup_prim((event_t)&ocpg_event, FALSE, THREAD_AWAKENED);
-}
-
-/* the governor told to look at the M3s' ceiling now (its wait cut short: gov_thread()) */
-static void
-ocpg_kick_now(void)
-{
-	__atomic_store_n(&ocpg_kick, true, __ATOMIC_RELEASE);
-	(void)thread_wakeup_prim((event_t)&boost_event, FALSE, THREAD_AWAKENED);
-}
-
-/* latched for the boot: stage two never again */
-static void
-ocpg_die(const char *why)
-{
-	if (!ocpg.dead) {
-		ocpg.dead = true;
-		ocpg.dead_why = why;
-		say("cpufreq_gov: ocp_guard: DEAD for this boot: %s; the M3s stay at or under %u kHz\n", why, OCPG_WO_KHZ);
-	}
-	ocpg_kick_now();
-}
-
-/* the thread's wait: woken by the interrupt, a rate change's IRP, or the deadline */
-static void
-ocpg_sleep_ms(uint64_t ms)
-{
-	uint64_t deadline;
-
-	clock_interval_to_deadline((uint32_t)ms, NSEC_PER_MSEC, &deadline);
-	(void)assert_wait_deadline((event_t)&ocpg_event, THREAD_UNINT, deadline);
-	(void)thread_block(NULL);
-}
-
-/* the GIC raises SPI 213 by software (GICD_ISPENDR): true when the handler counted it within OCPG_TEST_MS */
-static bool
-ocpg_test_interrupt(void)
-{
-	uint32_t before = __atomic_load_n(&ocpg_spi_count, __ATOMIC_ACQUIRE);
-	uint64_t until = mach_absolute_time() + ocpg_ms_to_abs(OCPG_TEST_MS);
-
-	if (ocpg_gicd == 0 || !ocpg.attached) {
-		return false;
-	}
-	*(volatile uint32_t *)(ocpg_gicd + 0x200 + 4 * (OCPG_INTID / 32)) = 1u << (OCPG_INTID % 32);
-	__builtin_arm_dsb(0xf);     /* DSB SY */
-	while (__atomic_load_n(&ocpg_spi_count, __ATOMIC_ACQUIRE) == before && mach_absolute_time() < until) {
-		ocpg_sleep_ms(2);
-	}
-	ocpg.tests++;
-	return __atomic_load_n(&ocpg_spi_count, __ATOMIC_ACQUIRE) != before;
-}
-
-/* the M3s' power, as the PMU says (CLUSTER1_CPUn_STATUS [3:0], 0xF on): read, never written */
-static void
-ocpg_read_pmu(void)
-{
-	for (uint32_t n = 0; n < 4 && ocpg_pmu != 0; n++) {
-		ocpg.pmu_status[n] = *(volatile uint32_t *)(ocpg_pmu + 0x4 + 8 * n) & 0xf;
-	}
-}
-
-/*
- * How many M3s are off: taken offline by this kernel (PSCI CPU_OFF) and read off by the PMU. This kernel has no way to take
- * an M3 offline (SweetCPU::haltCPU panics; a parked M3 is only kept idle in WFI, a c2 one powered down until its next
- * interrupt, and Samsung counts both as online), so none is. When the fork can, this is where it says so.
- */
-static uint32_t
-ocpg_m3s_off(void)
-{
-	return 0;
-}
-
-/* the PMIC's CPU over-current warning, read (never written): on when bit 7 of OCP_WARN1 is set */
-static void
-ocpg_read_pmic(bool say_it)
-{
-	uint8_t w1 = 0, w2 = 0;
-	int e1 = OCPG_PMIC_READ(OCPG_WARN1, &w1);
-	int e2 = OCPG_PMIC_READ(OCPG_WARN2, &w2);
-	bool on = e1 == 0 && (w1 & OCPG_WARN_EN) != 0;
-
-	if (say_it || on != ocpg.pmic_on || (e1 == 0 && w1 != ocpg.warn1)) {
-		say("cpufreq_gov: ocp_guard: the S2MPS18's OCP_WARN1 (CPU) %#x (%d), OCP_WARN2 (GPU) %#x (%d): the CPU warning %s "
-		    "(Samsung's kernel writes 0x80 at every boot; this one only reads)\n", w1, e1, w2, e2, on ? "on" : "NOT on");
-	}
-	ocpg.warn1 = w1;
-	ocpg.warn2 = w2;
-	if (ocpg.pmic_on && !on && ocpg_mode >= 3) {
-		ocpg_die("the PMIC's CPU over-current warning went off");
-	}
-	ocpg.pmic_on = on;
-	if ((ocpg_flags & 1) != 0) {
-		uint8_t int5 = 0;
-
-		if (OCPG_PMIC_READ(OCPG_INT5, &int5) == 0 && (int5 & 0x2) != 0) {
-			ocpg.buck2_ocp++;
-			say("cpufreq_gov: ocp_guard: the S2MPS18's INT5 %#x: BUCK2 (vdd_cpucl1) reached its current limit (%u so far)\n",
-			    int5, ocpg.buck2_ocp);
-		}
-	}
-}
-
-/* Samsung's exynos_ocp_work(), on the M3 (level 3); level 2 only reads the flag */
-static void
-ocpg_handle(const char *why)
-{
-	uint64_t gcu, thrott;
-
-	if (ocpg_mode < 3) {
-		thrott = ocpg_rd_thrott();
-		if ((thrott & OCPG_ERRA) != 0) {
-			ocpg.trips++;
-			say("cpufreq_gov: ocp_guard: %s: OCPTHROTTCTL %#llx, the throttle flag SET (%u; level 2: left as it is)\n", why,
-			    thrott, ocpg.trips);
-		}
-		return;
-	}
-	gcu = ocpg_rd_gcu();
-	ocpg_wr_gcu(gcu & ~OCPG_ERRAEN);
-	thrott = ocpg_rd_thrott();
-	if ((thrott & OCPG_ERRA) != 0) {
-		uint32_t from = __atomic_load_n(&ocpg_clip, __ATOMIC_ACQUIRE), l;
-		struct cluster *b = &clusters[1];
-
-		ocpg_wr_thrott(thrott & ~OCPG_ERRA);
-		from = from != 0 ? from : __atomic_load_n(&ocpg_seen_ceiling, __ATOMIC_ACQUIRE);
-		l = level_at_most(b, from);
-		l = l + 1 < b->n && l < b->lowest ? l + 1 : l;
-		__atomic_store_n(&ocpg_clip, b->levels[l], __ATOMIC_RELEASE);
-		ocpg_kick_now();
-		ocpg.trips++;
-		say("cpufreq_gov: ocp_guard: THROTTLE (%s, %u so far): OCPTHROTTCTL %#llx; the M3s' ceiling %u -> %u kHz (rate %u)\n",
-		    why, ocpg.trips, thrott, from, b->levels[l], b->cur);
-	}
-	ocpg_wr_gcu(gcu | OCPG_ERRAEN);
-	ocpg.gcu = ocpg_rd_gcu();
-	if ((ocpg.gcu & OCPG_ERRAEN) == 0) {
-		ocpg_die("GCUCTL's interrupt enable does not read back set");
-	}
-}
-
-/* the M3's IRP to what the governor is about to ask (level 3), read back */
-static void
-ocpg_set_irp(void)
-{
-	uint32_t want = __atomic_load_n(&ocpg_irp_want, __ATOMIC_ACQUIRE);
-	uint64_t v;
-
-	if (ocpg_mode < 3 || want == ~0u || want == __atomic_load_n(&ocpg_irp_done, __ATOMIC_ACQUIRE)) {
-		return;
-	}
-	v = ocpg_rd_intctl();
-	ocpg_wr_intctl((v & ~(OCPG_IRP_MASK << OCPG_IRP_SHIFT)) | ((uint64_t)want << OCPG_IRP_SHIFT));
-	ocpg.intctl = ocpg_rd_intctl();
-	if (((ocpg.intctl >> OCPG_IRP_SHIFT) & OCPG_IRP_MASK) == want) {
-		__atomic_store_n(&ocpg_irp_done, want, __ATOMIC_RELEASE);
-	} else {
-		ocpg_die("OCPINTCTL's IRP does not read back");
-	}
-}
-
-/* the guard's thread: bound to the first M3 for its life, as Samsung's driver does its work on data->cpu */
-__attribute__((noreturn)) static void
-ocpg_thread(void *arg __unused, wait_result_t wr __unused)
-{
-	const ml_topology_info_t *topology = ml_get_topology_info();
-	uint64_t midr, last_poll = 0, last_pmic = 0, last_test = 0, trip_at = 0;
-	uint32_t handled = 0;
-
-	/* the first M3 the scheduler has (one that has been idle: the governor's measure() says so), ten seconds at most */
-	for (int tries = 0; tries < 100 && ocpg_cpu < 0; tries++) {
-		for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
-			if (OCPG_CPU_CLUSTER(&topology->cpus[i]) == clusters[1].affinity && ever_idle_cpu(i)) {
-				ocpg_cpu = (int)topology->cpus[i].cpu_id;
-				break;
-			}
-		}
-		if (ocpg_cpu < 0) {
-			ocpg_sleep_ms(100);
-		}
-	}
-	if (ocpg_mode >= 2 && (ocpg_cpu < 0 || cpu_to_processor(ocpg_cpu) == NULL)) {
-		ocpg_die("no M3 to run on");
-		ocpg_mode = 1;
-	}
-	if (ocpg_mode >= 2) {
-		(void)thread_bind(cpu_to_processor(ocpg_cpu));
-		(void)thread_block(NULL);
-		midr = __builtin_arm_rsr64("MIDR_EL1");
-		if (((midr >> 24) & 0xff) != 0x53) {
-			say("cpufreq_gov: ocp_guard: cpu %d is no M3 (MIDR %#llx): its registers left alone\n", ocpg_cpu, midr);
-			ocpg_die("not on an M3");
-			ocpg_mode = 1;
-		}
-	}
-	if (ocpg_mode >= 2) {
-		say("cpufreq_gov: ocp_guard: reading the OCP registers on cpu %d now (no \"read\" line after this one: the read "
-		    "did not come back)\n", ocpg_cpu);
-		ocpg.thrott = ocpg_rd_thrott();
-		ocpg.gcu = ocpg_rd_gcu();
-		ocpg.intctl = ocpg_rd_intctl();
-		ocpg.cnta = ocpg_rd_cnta();
-		ocpg.bott = ocpg_rd_bott();
-		ocpg.regs_read = true;
-		say("cpufreq_gov: ocp_guard: read: OCPTHROTTCTL %#llx (flag %u), GCUCTL %#llx (interrupt %s), OCPINTCTL %#llx (IRP %llu), "
-		    "OCPTHROTTCNTA %#llx, OCPTIDEPBOTTHRESH %#llx\n", ocpg.thrott, (ocpg.thrott & OCPG_ERRA) != 0, ocpg.gcu,
-		    (ocpg.gcu & OCPG_ERRAEN) ? "on" : "OFF", ocpg.intctl, (ocpg.intctl >> OCPG_IRP_SHIFT) & OCPG_IRP_MASK, ocpg.cnta,
-		    ocpg.bott);
-	}
-	if (ocpg_mode >= 3) {
-		if ((ocpg.gcu & OCPG_ERRAEN) == 0) {
-			/* Samsung's driver never turns it on at its start: the firmware has; when it has not, nothing here does */
-			ocpg_die("GCUCTL's interrupt enable is off as the firmware left it");
-		} else if ((ocpg.thrott & OCPG_ERRA) != 0) {
-			ocpg_wr_thrott(ocpg.thrott & ~OCPG_ERRA);
-			say("cpufreq_gov: ocp_guard: the throttle flag was set before arming (from before this kernel): cleared\n");
-		}
-		__atomic_store_n(&ocpg_irp_want, ocpg_irp(clusters[1].cur), __ATOMIC_RELEASE);
-		ocpg_set_irp();
-	}
-	ocpg.test_ok = ocpg_test_interrupt();
-	say("cpufreq_gov: ocp_guard: SPI %u raised by the GIC by software: %s\n", OCPG_INTID,
-	    ocpg.test_ok ? "the handler ran" : "the handler did NOT run");
-	if (!ocpg.test_ok) {
-		ocpg_die("the interrupt path's test failed");
-	}
-	ocpg.armed = ocpg_mode >= 3 && !ocpg.dead && ocpg.regs_read && ocpg.pmic_on;
-	say("cpufreq_gov: ocp_guard: level %u: %s\n", ocpg_mode, ocpg.armed ? "ARMED as Samsung's driver runs it (the ceiling stays "
-	    "1794000 below level 4)" : ocpg_mode >= 3 ? "NOT armed" : "observing only");
-	last_test = mach_absolute_time();
-	for (;;) {
-		uint64_t now = mach_absolute_time();
-		uint32_t count = __atomic_load_n(&ocpg_spi_count, __ATOMIC_ACQUIRE);
-
-		__atomic_store_n(&ocpg_beat, now, __ATOMIC_RELEASE);
-		if (ocpg_mode >= 2) {
-			ocpg_set_irp();
-			if (count != handled) {
-				handled = count;
-				ocpg.interrupts = count;
-				ocpg_handle("interrupt");
-				if (__atomic_load_n(&ocpg_clip, __ATOMIC_ACQUIRE) != 0) {
-					trip_at = now;
-				}
-			}
-			if (now - last_poll >= ocpg_ms_to_abs(1000)) {
-				uint64_t thrott = ocpg_rd_thrott();
-
-				last_poll = now;
-				ocpg.cnta = ocpg_rd_cnta();
-				if ((thrott & OCPG_ERRA) != 0 &&
-				    now - __atomic_load_n(&ocpg_spi_last, __ATOMIC_ACQUIRE) > ocpg_ms_to_abs(OCPG_LATE_MS)) {
-					ocpg.flag_polled++;
-					if (ocpg_mode >= 3) {
-						ocpg_die("the throttle flag set with no interrupt behind it");
-					}
-					ocpg_handle("polled");
-					trip_at = now;
-				}
-				if (ocpg_mode >= 3 && (ocpg_rd_gcu() & OCPG_ERRAEN) == 0) {
-					ocpg_die("GCUCTL's interrupt enable found off");
-				}
-			}
-			if (ocpg_mode >= 3 && __atomic_load_n(&ocpg_clip, __ATOMIC_ACQUIRE) != 0 &&
-			    now - trip_at >= ocpg_ms_to_abs(OCPG_RELEASE_MS)) {
-				/* exynos_ocp_work_release(), CPU_UTIL_MODE: the M3s' summed load under half of the four */
-				if (clusters[1].sum_now < OCPG_RELEASE_SUM) {
-					__atomic_store_n(&ocpg_clip, 0, __ATOMIC_RELEASE);
-					ocpg_kick_now();
-					ocpg.releases++;
-				} else {
-					trip_at = now;
-				}
-			}
-		}
-		if (now - last_pmic >= ocpg_ms_to_abs(10000)) {
-			last_pmic = now;
-			ocpg_read_pmic(false);
-			ocpg_read_pmu();
-		}
-		if (now - last_test >= ocpg_ms_to_abs(60000)) {
-			last_test = now;
-			if (!ocpg_test_interrupt()) {
-				ocpg_die("the interrupt path's test failed");
-			}
-		}
-		ocpg_sleep_ms(__atomic_load_n(&ocpg_clip, __ATOMIC_ACQUIRE) != 0 ? OCPG_RELEASE_MS : 250);
-	}
-}
-
-/* the guard alive and armed: what stage two stands on */
-static bool
-ocpg_alive(void)
-{
-	uint64_t beat = __atomic_load_n(&ocpg_beat, __ATOMIC_ACQUIRE);
-
-	return ocpg.armed && !ocpg.dead && ocpg.pmic_on && beat != 0 && mach_absolute_time() - beat < ocpg_ms_to_abs(1000);
-}
-
-/* level 4's rule (hakios.exynos_cpufreq_ceiling.h) as it stands now; stage two's decision said once a change */
-static enum ceil_why
-ocpg_top(struct cluster *c)
-{
-	struct ceil_in in = { .guard = ocpg_mode, .alive = ocpg_alive(), .temp_fresh = temp_fresh(c),
-		              .big_mc = hakios_exynos_tmu_zone_mc(c->tmu_zone), .m3s_off = ocpg_m3s_off() };
-	enum ceil_why why = ceil_why(&in);
-
-	if (why != ocpg.two_said && ocpg_mode >= 4) {
-		ocpg.two_said = why;
-		say("cpufreq_gov: ocp_guard: stage two: %s (%u M3s on, big %d mC)\n", ceil_reason(why), ceil_m3s_on(&in), in.big_mc);
-	}
-	return why;
-}
-
-/* every option's ceiling for the M3s through the one rule: 1794000 unless level 4's holds; said once when it holds them */
-static uint32_t
-big_held(struct cluster *c, uint32_t max)
-{
-	static bool said;
-	uint32_t held = ceil_big(max, ocpg_top(c));
-
-	if (held == CEIL_HELD_KHZ && max > held && !said) {
-		said = true;
-		say("cpufreq_gov: big: %s asks up to %u kHz; held at 1794 MHz: needs ocp_guard=4 (docs/ios27/OCP.md)\n",
-		    gov_policy == 3 ? "gov_policy=3" : "cpufreq_gov_big_max=", max);
-	}
-	return held;
-}
-
-/* ceiling_now()'s last step for the M3s: at most 1794000 unless level 4's rule holds (big_held()); the clip after a throttle */
-static uint32_t
-ocpg_ceiling(struct cluster *c, uint32_t max)
-{
-	uint32_t clip = __atomic_load_n(&ocpg_clip, __ATOMIC_ACQUIRE);
-
-	max = big_held(c, max);
-	__atomic_store_n(&ocpg_seen_ceiling, max, __ATOMIC_RELEASE);
-	return clip != 0 ? MIN(max, clip) : max;
-}
-
-/*
- * Before the M3s go to khz (set_rate): the IRP for it asked of the guard's thread (exynos-ocp's PRECHANGE notifier, which
- * queues it to cpu 4 the same way). Above 1794000 the change waits for the IRP to read back, at most 5 ms; without it the
- * M3s go no higher than 1794000.
- */
-static uint32_t
-ocpg_prechange(struct cluster *c, uint32_t khz)
-{
-	uint32_t want;
-
-	if (ocpg_mode < 3) {
-		return khz;
-	}
-	want = ocpg_irp(khz);
-	__atomic_store_n(&ocpg_irp_want, want, __ATOMIC_RELEASE);
-	(void)thread_wakeup_prim((event_t)&ocpg_event, FALSE, THREAD_AWAKENED);
-	if (khz <= OCPG_WO_KHZ) {
-		return khz;
-	}
-	for (int i = 0; i < 50 && __atomic_load_n(&ocpg_irp_done, __ATOMIC_ACQUIRE) != want; i++) {
-		delay(100);
-	}
-	if (__atomic_load_n(&ocpg_irp_done, __ATOMIC_ACQUIRE) != want || !ocpg_alive()) {
-		return c->levels[level_at_most(c, OCPG_WO_KHZ)];
-	}
-	return khz;
-}
-
-/* a throttle, a release or a death changes the ceiling now: the governor brings the M3s under it at once (gov_thread()) */
-static bool
-ocpg_take_kick(void)
-{
-	return ocpg_mode != 0 && __atomic_exchange_n(&ocpg_kick, false, __ATOMIC_ACQ_REL);
-}
-
-/* a line every ten seconds with the guard on */
-static void
-ocpg_line(uint64_t seconds)
-{
-	static uint64_t last;
-
-	if (ocpg_mode == 0 || (seconds - last < 10 && last != 0)) {
-		return;
-	}
-	last = seconds;
-	say("cpufreq_gov: ocp_guard: %llu s: level %u %s | interrupts %u (tests %u) | throttles %u, polled %u, released %u | clip %u | "
-	    "IRP %u | PMIC warning %s | M3 power %x %x %x %x | buck2 limit %u%s%s\n", seconds, ocpg_mode,
-	    ocpg.dead ? "DEAD" : ocpg.armed ? "armed" : "not armed", __atomic_load_n(&ocpg_spi_count, __ATOMIC_ACQUIRE), ocpg.tests,
-	    ocpg.trips, ocpg.flag_polled, ocpg.releases, __atomic_load_n(&ocpg_clip, __ATOMIC_ACQUIRE),
-	    __atomic_load_n(&ocpg_irp_done, __ATOMIC_ACQUIRE), ocpg.pmic_on ? "on" : "OFF", ocpg.pmu_status[0], ocpg.pmu_status[1],
-	    ocpg.pmu_status[2], ocpg.pmu_status[3], ocpg.buck2_ocp, ocpg.dead ? ": " : "", ocpg.dead ? ocpg.dead_why : "");
-}
-
-/* from gov_setup(), once the clusters are known: the mappings, the PMIC read, the interrupt, the thread */
-static void
-ocpg_start(void)
-{
-	thread_t thread;
-	kern_return_t kr;
-
-	if (ocpg_mode == 0) {
-		return;
-	}
-	ocpg_gicd = ml_io_map(OCPG_GICD_PA, 0x1000);
-	ocpg_pmu = ml_io_map(OCPG_PMU_CL1_PA, 0x1000);
-	ocpg_read_pmic(true);
-	ocpg_read_pmu();
-	kr = OCPG_SPI_ATTACH(OCPG_INTID, true, ocpg_interrupt, NULL);
-	ocpg.attached = kr == KERN_SUCCESS;
-	say("cpufreq_gov: ocp_guard=%u: SPI %u (exynos-ocp's 181), rising edge, on the boot processor: %s (%d); the M3s' "
-	    "power %x %x %x %x (0xf on); the M3s held at or under %u kHz%s\n", ocpg_mode, OCPG_INTID,
-	    ocpg.attached ? "attached" : "NOT attached", kr, ocpg.pmu_status[0], ocpg.pmu_status[1], ocpg.pmu_status[2],
-	    ocpg.pmu_status[3], OCPG_WO_KHZ, ocpg_mode >= 4 ? " until stage two's rule holds" : "");
-	if (!ocpg.attached) {
-		ocpg_die("SPI 213 not attached");
-	}
-	if (kernel_thread_start(ocpg_thread, NULL, &thread) != KERN_SUCCESS) {
-		ocpg_die("no thread");
-		return;
-	}
-	thread_deallocate(thread);
-}
-
 static uint32_t
 ceiling_now(struct cluster *c)
 {
 	uint32_t max = c->ceiling;
 
-	if (gov_policy != 1) {
-		if (!temp_fresh(c)) {
-			max = MIN(max, c->scion_safe);
-		} else if (c == &clusters[1] && gov_policy == 3) {
-			max = scion_limit(&scion_soc, big_cores);
-		}
-	} else if (c == &clusters[1]) {
-		max = MIN(max, ocp_on ? ocp_big_limit(big_busy(c)) : big_online_limit(c->online));
+	if (c == &clusters[1]) {
+		max = MIN(max, big_online_limit(gov_is_8895 ? c->active_cores : c->online));
 		if (c->temp_mc == NOT_READ_MC) {
 			max = MIN(max, NO_TEMP_BIG_MAX);
-		}
-	}
-	if (c == &clusters[1] && ocp_on) {
-		/* (the scion policies too: Samsung's limit for the M3s the scheduler has, and a throttle's level off) */
-		max = MIN(max, ocp_big_limit(MIN(big_busy(c), big_cores)));
-		if (ocp_clip != 0) {
-			max = MIN(max, ocp_clip);
 		}
 	}
 	if (c->thermal > 0) {
 		max = MIN(max, c->levels[MIN(c->thermal, c->n - 1)]);
 	}
-	if (c == &clusters[1] && !ocp_on) {
-		max = ocpg_ceiling(c, max);  /* (every option: 1794000 unless ocp_guard=4's rule holds; not cpufreq_ocp=1's limits) */
-	}
 	return c->levels[level_at_most(c, max)];
-}
-
-/* scion: a finger holds the touch floor: an event just now, or one down and not silent for too long */
-static bool
-touch_held(uint64_t now)
-{
-	uint64_t last = __atomic_load_n(&touch_last, __ATOMIC_ACQUIRE);
-
-	if (boost_on(last, boost_span, now)) {
-		return true;
-	}
-	return last != 0 && boost_span != 0 && __atomic_load_n(&fingers, __ATOMIC_ACQUIRE) != 0 && now - last <= hold_span;
-}
-
-/* scion: frames that are moving something. An idle screen presents ten a second all day (fb_tcoal's comment in the framebuffer). */
-static bool
-frames_moving(uint64_t now)
-{
-	return boost_on(__atomic_load_n(&frame_last, __ATOMIC_ACQUIRE), frame_span, now) &&
-	       __atomic_load_n(&frame_gap, __ATOMIC_RELAXED) <= moving_span;
-}
-
-/* scion: a boost holds: the shorter window */
-static bool
-interactive(uint64_t now)
-{
-	return touch_held(now) || frames_moving(now);
-}
-
-/* this file's thread only: time spent in each state, for the stat line */
-static void
-dev_state_update(uint64_t now)
-{
-	uint64_t last = __atomic_load_n(&frame_last, __ATOMIC_ACQUIRE), touch = __atomic_load_n(&touch_last, __ATOMIC_ACQUIRE), ns;
-	enum scion_state to;
-
-	absolutetime_to_nanoseconds(now - MAX(last, touch), &ns);
-	to = scion_state(__atomic_load_n(&fingers, __ATOMIC_ACQUIRE), frames_moving(now), ns / NSEC_PER_MSEC, dev_state);
-	if (dev_since != 0) {
-		absolutetime_to_nanoseconds(now - dev_since, &ns);
-		dev_ms[dev_state] += ns / NSEC_PER_MSEC;
-	}
-	dev_since = now;
-	dev_state = to;
-}
-
-/* the window now, in mach_absolute_time units */
-static uint64_t
-window_span(uint64_t now)
-{
-	uint64_t span;
-
-	nanoseconds_to_absolutetime((uint64_t)(gov_policy != 1 && interactive(now) ? BOOST_WINDOW_MS : window_ms) * NSEC_PER_MSEC,
-	    &span);
-	return span;
 }
 
 /* the floor the boosts on now give the cluster, a level, clamped by the ceiling now (0: no boost on) */
@@ -1285,19 +367,6 @@ static uint32_t
 boost_floor(struct cluster *c, uint64_t now)
 {
 	uint32_t khz = 0;
-
-	if (gov_policy != 1) {
-		if (c->burst && boost_on(__atomic_load_n(&finger_edge, __ATOMIC_ACQUIRE), burst_span, now)) {
-			return ceiling_now(c);
-		}
-		if (touch_held(now)) {
-			khz = c == &clusters[1] && gov_policy == 4 && pace.floor != 0 ? pace.floor : c->scion_touch;
-		}
-		if (frames_moving(now)) {
-			khz = MAX(khz, c->frame_khz);
-		}
-		return khz == 0 ? 0 : MIN(c->levels[level_at_least(c, khz)], ceiling_now(c));
-	}
 
 	if (boost_on(__atomic_load_n(&touch_last, __ATOMIC_ACQUIRE), boost_span, now)) {
 		khz = MAX(khz, c->touch_khz);
@@ -1313,20 +382,6 @@ boost_floor(struct cluster *c, uint64_t now)
 
 static void set_rate(struct cluster *c, uint32_t khz, uint32_t max);
 
-/* a boost has raised the M3s: how long after the gesture's first event, the first time for that gesture */
-static void
-ramp_raise(uint64_t now)
-{
-	uint64_t began = __atomic_load_n(&ramp_began, __ATOMIC_ACQUIRE);
-
-	if (began != 0 && now >= began && !ramp_raised) {
-		ramp_raised = true;
-		nums.raise_n++;
-		nums.raise_sum += now - began;
-		nums.raise_max = MAX(nums.raise_max, now - began);
-	}
-}
-
 /* the clusters under their boost floor raised to it now (between windows; nothing measured) */
 static void
 boost(uint64_t now)
@@ -1339,10 +394,6 @@ boost(uint64_t now)
 		if (c->cur != 0 && c->online != 0 && floor > c->cur) {
 			set_rate(c, floor, ceiling_now(c));
 			c->low_windows = 0;
-			c->rate = (struct scion_rate){ 0 };
-			if (i == 1) {
-				ramp_raise(mach_absolute_time());
-			}
 			__atomic_fetch_add(&boost_raises, 1, __ATOMIC_RELAXED);
 		}
 	}
@@ -1380,15 +431,14 @@ dvfs_request(uint32_t index, uint32_t khz, uint32_t answer[4])
 static void
 read_back(struct cluster *c, uint32_t asked)
 {
-	uint32_t got = 0;
-	int e;
-
-	/* the APM has said it does not say (every run so far): no second request for each change */
-	if (gov_policy != 1 && c->asked) {
+	if (gov_is_8895) {
 		c->cur = asked;
+		c->asked = true;
 		return;
 	}
-	e = hakios_acpm_dvfs_get(c->index, &got);
+	uint32_t got = 0;
+	int e = hakios_acpm_dvfs_get(c->index, &got);
+
 	if (e == 0 && got != 0) {
 		c->cur = got;
 		c->asked = false;
@@ -1402,47 +452,12 @@ read_back(struct cluster *c, uint32_t asked)
 	c->asked = true;
 }
 
-/* the time since the last call counted to the bucket of the rate it was spent at */
-static void
-residency(struct cluster *c, uint64_t now)
-{
-	uint32_t b = 0;
-
-	while (b < RES_BUCKETS - 1 && c->cur >= c->res_khz[b]) {
-		b++;
-	}
-	if (c->rate_since != 0 && now > c->rate_since) {
-		c->res[b] += now - c->rate_since;
-	}
-	c->rate_since = now;
-}
-
 static void
 set_rate(struct cluster *c, uint32_t khz, uint32_t max)
 {
 	uint32_t answer[4];
-	uint64_t began, took, bounce;
-	int e;
+	int e = dvfs_request(c->index, khz, answer);
 
-	if (c == &clusters[1] && !ocp_on) {
-		khz = big_held(c, khz); /* (as ceiling_now(): the boot's first rate and every other request too) */
-	}
-	if (c == &clusters[1]) {
-		ocp_level(khz);         /* (cpufreq_ocp=1 only: before the change, as exynos-ocp's PRECHANGE notifier) */
-	}
-	if (c == &clusters[1] && ocpg_mode != 0) {
-		khz = ocpg_prechange(c, khz);   /* (ocp_guard=3 and up: the IRP first, as exynos-ocp's PRECHANGE notifier) */
-	}
-	began = mach_absolute_time();
-	e = dvfs_request(c->index, khz, answer);
-
-	residency(c, began);
-	nanoseconds_to_absolutetime((uint64_t)BOUNCE_MS * NSEC_PER_MSEC, &bounce);
-	if (e == 0 && khz > c->cur && c->last_down != 0 && began - c->last_down <= bounce) {
-		c->reversals++;
-	} else if (e == 0 && khz < c->cur) {
-		c->last_down = began;
-	}
 	if (e != 0) {
 		if (c->errors++ < 5) {
 			say("cpufreq_gov: %s: asked %u kHz: the APM did not answer (%d); the rate stays %u kHz\n", c->name, khz, e,
@@ -1466,10 +481,6 @@ set_rate(struct cluster *c, uint32_t khz, uint32_t max)
 			read_back(c, c->levels[lower]);
 		}
 	}
-	took = mach_absolute_time() - began;
-	nums.acpm_n++;
-	nums.acpm_sum += took;
-	nums.acpm_max = MAX(nums.acpm_max, took);
 }
 
 /*
@@ -1524,8 +535,7 @@ measure(uint64_t span)
 
 	clusters[0].load = clusters[1].load = 0;
 	clusters[0].online = clusters[1].online = 0;
-	clusters[0].sum_now = clusters[1].sum_now = 0;
-	memset(clusters[1].core_load, 0, sizeof(clusters[1].core_load));
+	clusters[0].active_cores = clusters[1].active_cores = 0;
 	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
 		uint32_t aff = (topology->cpus[i].phys_id >> 8) & 0xff;
 		uint64_t idle = 0, busy;
@@ -1543,116 +553,43 @@ measure(uint64_t span)
 		if (c == NULL || !ever_idle[i]) {
 			continue;
 		}
+		uint32_t pct = (uint32_t)(100 * busy / span);
 		c->online++;
-		c->load = MAX(c->load, (uint32_t)(100 * busy / span));
-		c->sum_now += (uint32_t)(100 * busy / span);
-		if (c == &clusters[1]) {
-			uint32_t load = (uint32_t)(100 * busy / span), at = MIN(c->online - 1, SCION_BIG_CORES - 1);
-
-			for (; at > 0 && c->core_load[at - 1] < load; at--) {
-				c->core_load[at] = c->core_load[at - 1];
-			}
-			c->core_load[at] = load;
+		if (pct >= 15) {
+			c->active_cores++;
 		}
-	}
-}
-
-/*
- * This many M3s for the scheduler. To fewer: the rate is raised only afterwards. To more: the rate first, down to what that many
- * may run at, and no core comes back while the APM has not taken it. The last M3s of the topology are the ones parked.
- */
-static void
-cores_set(uint32_t cores, uint64_t now)
-{
-	const ml_topology_info_t *topology = ml_get_topology_info();
-	struct cluster *b = &clusters[1];
-	uint32_t mask = ~0u, m3 = 0;
-
-	if (cores == big_cores) {
-		return;
-	}
-	if (cores > big_cores && b->cur > scion_limit(&scion_soc, cores)) {
-		set_rate(b, scion_limit(&scion_soc, cores), scion_limit(&scion_soc, cores));
-		if (b->cur > scion_limit(&scion_soc, cores)) {
-			return;
-		}
-	}
-	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
-		if (((topology->cpus[i].phys_id >> 8) & 0xff) == b->affinity && ++m3 > cores) {
-			mask &= ~(1u << topology->cpus[i].cpu_id);
-		}
-	}
-	sched_perfcontrol_update_recommended_cores(mask);
-	if (cores < big_cores) {
-		few_since = now;
-	} else {
-		few_time += now - few_since;
-	}
-	big_cores = cores;
-}
-
-/* scion's window for a cluster: the M3s' count, then the rate, under the ceiling that count allows */
-static void
-decide_scion(struct cluster *c, uint64_t now, uint32_t window)
-{
-	uint32_t max, target;
-
-	if (c == &clusters[1]) {
-		int32_t mc = hakios_exynos_tmu_zone_now_mc(c->tmu_zone);
-
-		dev_state_update(now);
-		cores_set(gov_policy != 3 || !temp_fresh(c) || !scion_temp_ok(mc, 0) || c->thermal != 0 ? SCION_BIG_CORES :
-		    scion_cores(&park, &scion_soc, big_cores, c->core_load, clusters[0].load, c->cur, mc, window), now);
-		if (gov_policy == 4) {
-			uint32_t late = __atomic_exchange_n(&frames_late, 0, __ATOMIC_RELAXED);
-			uint32_t on_time = __atomic_exchange_n(&frames_on_time, 0, __ATOMIC_RELAXED);
-
-			if (touch_held(now)) {
-				(void)scion_pace(&pace, c->levels, c->n, late, on_time, scion_soc.big_frame, scion_soc.big_touch, window);
-			} else {
-				pace = (struct scion_pace){ 0 };
-			}
-		}
-	}
-	max = ceiling_now(c);
-	target = scion_rate(&c->rate, c->levels, c->n, c->cur, c->load, MAX(c->floor, c->boost_floor), max, window);
-	if (target != c->cur) {
-		set_rate(c, target, max);
+		c->load = MAX(c->load, pct);
 	}
 }
 
 static void
-decide(struct cluster *c, uint64_t now, uint32_t window)
+decide(struct cluster *c, uint64_t now)
 {
-	uint32_t max = ceiling_now(c), want, target;
+	bool doze = __atomic_load_n(&gov_display_asleep, __ATOMIC_ACQUIRE);
+	uint32_t max = ceiling_now(c), floor = c->floor, want, target;
 
+	if (doze) {
+		uint32_t doze_cap = gov_is_8895
+			? (c == &clusters[0] ? 715000 : 741000)
+			: (c->index == 2 ? 832000 : 741000);
+		max = MIN(max, c->levels[level_at_most(c, doze_cap)]);
+		floor = c->levels[c->n - 1];
+	}
 	c->load_sum += c->load;
 	c->windows++;
-	c->stat_windows++;
-	c->sum_sum += c->sum_now;
-	if (c->load >= SATURATED && c->cur < max) {
-		c->sat++;
-	}
-	c->boost_floor = boost_floor(c, now);
+	c->boost_floor = doze ? 0 : boost_floor(c, now);
 	if (c->online == 0 || c->cur == 0) {
 		return;
 	}
-	if (gov_policy != 1) {
-		decide_scion(c, now, window);
-		return;
-	}
-	if (c == &clusters[1]) {
-		cores_set(SCION_BIG_CORES, now);
-	}
 	want = c->levels[level_at_least(c, (uint64_t)c->cur * c->load / target_load)];
-	if (c->load >= SATURATED && c->touch_khz != 0) {
+	if (!doze && c->load >= SATURATED && c->touch_khz != 0) {
 		/* no time left over to say how much more it needs: the touch-boost rate at once, then the load's again */
 		want = MAX(want, c->levels[level_at_least(c, c->touch_khz)]);
 	}
-	target = MAX(want, c->floor);
+	target = MAX(want, floor);
 	target = MAX(target, c->boost_floor);
 	target = MIN(target, max);
-	if (target < c->cur && c->cur <= max) {
+	if (!doze && target < c->cur && c->cur <= max) {
 		if (++c->low_windows < down_windows) {
 			return;
 		}
@@ -1660,29 +597,6 @@ decide(struct cluster *c, uint64_t now, uint32_t window)
 	c->low_windows = 0;
 	if (target != c->cur) {
 		set_rate(c, target, max);
-	}
-}
-
-/* once a second with cpufreq_ocp=1: a hardware throttle since the last look takes a level off the M3s' ceiling */
-static void
-ocp_poll(void)
-{
-	struct cluster *b = &clusters[1];
-	struct ocp_m3 r = { .take_hit = true };
-
-	if (!ocp_on || !ocp_on_m3(&r)) {
-		return;
-	}
-	if (r.hit) {
-		uint32_t from = level_at_most(b, MIN(b->cur, ceiling_now(b)));
-
-		ocp_hits++;
-		ocp_clip = b->levels[MIN(from + 1, b->lowest)];
-		say("cpufreq_gov: ocp: the M3s throttled for current (%u so far): their ceiling %u kHz for a second at least\n",
-		    ocp_hits, ocp_clip);
-	} else if (ocp_clip != 0) {
-		ocp_clip = 0;
-		say("cpufreq_gov: ocp: no throttle for a second: the M3s' ceiling back to %u kHz\n", ceiling_now(b));
 	}
 }
 
@@ -1714,7 +628,7 @@ cool(struct cluster *c)
 	c->temp_mc = read_temp(c);
 	if (c->temp_mc == NOT_READ_MC) {
 		c->thermal = 0;
-	} else if (c->temp_mc >= HOT_CUT_MC) {
+	} else if (c->temp_mc >= hot_cut_mc) {
 		c->thermal = c->lowest;
 	} else if (c->temp_mc >= c->control_mc) {
 		/* one level under where it runs now (or under the last thermal ceiling) */
@@ -1725,7 +639,6 @@ cool(struct cluster *c)
 		c->thermal = c->thermal > 1 && c->levels[c->thermal - 1] < c->ceiling ? c->thermal - 1 : 0;
 	}
 	if (c->thermal != before) {
-		c->cooled++;
 		say("cpufreq_gov: %s at %d.%d C: its ceiling %s %u kHz\n", c->name, c->temp_mc / 1000,
 		    (c->temp_mc < 0 ? -c->temp_mc : c->temp_mc) % 1000 / 100, c->thermal ? "now" : "back to",
 		    c->thermal ? c->levels[c->thermal] : c->ceiling);
@@ -1742,84 +655,6 @@ temp_text(char *out, size_t size, int32_t mc)
 	}
 }
 
-/* a gesture's progress: its floor reached, its ceiling reached, or a second gone (this file's thread, after any change) */
-static void
-ramp_check(uint64_t now)
-{
-	struct cluster *b = &clusters[1];
-	uint64_t began = __atomic_load_n(&ramp_began, __ATOMIC_ACQUIRE), second;
-
-	if (began == 0 || now < began) {
-		return;
-	}
-	nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
-	if (b->cur >= ceiling_now(b)) {
-		nums.top_n++;
-		nums.top_sum += now - began;
-		nums.top_max = MAX(nums.top_max, now - began);
-	} else if (now - began > second) {
-		nums.top_missed++;
-	} else {
-		return;
-	}
-	(void)__atomic_compare_exchange_n(&ramp_began, &began, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-	ramp_raised = false;
-}
-
-static uint64_t
-to_us(uint64_t span)
-{
-	uint64_t ns;
-
-	absolutetime_to_nanoseconds(span, &ns);
-	return ns / NSEC_PER_USEC;
-}
-
-/* the numbers to compare the policies by, since the line before (see the head); a line only after a second with any */
-static void
-stat_line(uint64_t seconds, uint64_t now, bool active)
-{
-	struct cluster *l = &clusters[0], *b = &clusters[1];
-	uint64_t fingered, since;
-	bool any = active || nums.acpm_n != 0;
-
-	if (!gov_stat || !any) {
-		return;
-	}
-	residency(l, now);
-	residency(b, now);
-	fingered = __atomic_exchange_n(&finger_time, 0, __ATOMIC_RELAXED);
-	since = __atomic_load_n(&finger_since, __ATOMIC_ACQUIRE);
-	if (since != 0 && __atomic_compare_exchange_n(&finger_since, &since, now, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-		fingered += now - since;
-	}
-	say("cpufreq_gov: state ms static %llu touched %llu animating %llu\n", dev_ms[SCION_STATIC], dev_ms[SCION_TOUCHED],
-	    dev_ms[SCION_ANIMATING]);
-	dev_ms[SCION_STATIC] = dev_ms[SCION_TOUCHED] = dev_ms[SCION_ANIMATING] = 0;
-	say("cpufreq_gov: stat %llu s: policy %u | big ms %llu %llu %llu %llu %llu, lit ms %llu %llu | sat big %u lit %u of %u | rev big "
-	    "%u lit %u | sum big %llu%% lit %llu%% | raise %u avg %llu us max %llu | top %u avg %llu ms max %llu, %u missed | acpm %u "
-	    "avg %llu us max %llu | fingers %llu ms | few %llu ms | cooled %u\n", seconds, gov_policy, to_us(b->res[0]) / 1000,
-	    to_us(b->res[1]) / 1000, to_us(b->res[2]) / 1000, to_us(b->res[3]) / 1000, to_us(b->res[4]) / 1000, to_us(l->res[0]) / 1000,
-	    to_us(l->res[1] + l->res[2] + l->res[3] + l->res[4]) / 1000,
-	    b->sat, l->sat, b->stat_windows, b->reversals, l->reversals, b->stat_windows ? b->sum_sum / b->stat_windows : 0,
-	    l->stat_windows ? l->sum_sum / l->stat_windows : 0, nums.raise_n, nums.raise_n ? to_us(nums.raise_sum) / nums.raise_n : 0,
-	    to_us(nums.raise_max), nums.top_n, nums.top_n ? to_us(nums.top_sum) / nums.top_n / 1000 : 0, to_us(nums.top_max) / 1000,
-	    nums.top_missed, nums.acpm_n, nums.acpm_n ? to_us(nums.acpm_sum) / nums.acpm_n : 0, to_us(nums.acpm_max),
-	    to_us(fingered) / 1000, to_us(few_time + (big_cores < SCION_BIG_CORES ? now - few_since : 0)) / 1000, b->cooled + l->cooled);
-	few_time = 0;
-	few_since = now;
-	for (int i = 0; i < 2; i++) {
-		struct cluster *c = &clusters[i];
-
-		for (int r = 0; r < RES_BUCKETS; r++) {
-			c->res[r] = 0;
-		}
-		c->sat = c->stat_windows = c->reversals = c->cooled = 0;
-		c->sum_sum = 0;
-	}
-	nums = (typeof(nums)){ 0 };
-}
-
 static void
 summary(uint64_t seconds)
 {
@@ -1829,8 +664,12 @@ summary(uint64_t seconds)
 	uint64_t now;
 	bool touched, framed;
 
-	l->measured = measure_mhz(l);
-	b->measured = measure_mhz(b);
+	if (__atomic_load_n(&gov_display_asleep, __ATOMIC_ACQUIRE)) {
+		l->measured = b->measured = 0;
+	} else {
+		l->measured = measure_mhz(l);
+		b->measured = measure_mhz(b);
+	}
 	temp_text(tb, sizeof(tb), b->temp_mc);
 	temp_text(tl, sizeof(tl), l->temp_mc);
 	snprintf(ml, sizeof(ml), l->measured ? "%u" : "?", l->measured);
@@ -1849,8 +688,6 @@ summary(uint64_t seconds)
 	    ceiling_now(b) / 1000, mb, tb, tl, l->changes + b->changes, touches, frames, raises,
 	    touched && framed ? "touch and frames on" : touched ? "touch on" : framed ? "frames on" : "off");
 	l->load_sum = l->windows = b->load_sum = b->windows = 0;
-	stat_line(seconds, now, touches != 0 || frames != 0 || raises != 0);
-	ocpg_line(seconds);
 }
 
 static void
@@ -1862,50 +699,53 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 	log_every = second * log_seconds;
 	measure(1);     /* the idle times so far, and which cores have been idle: the first window starts here */
 	for (;;) {
-		uint64_t now, ns, deadline, span_ms;
+		uint64_t now, ns, window, deadline;
 		bool tried = false;
 
 		/*
-		 * The window waited out, but woken by a boost (hakios_exynos_cpufreq_touch/frame) to raise a cluster at once. The
-		 * wait is asserted before the check, so a wakeup between the two is not lost: it ends the wait at once.
+		 * The window waited out, but woken by a boost (hakios_exynos_cpufreq_touch/frame) or display wake/sleep
+		 * (hakios_exynos_cpufreq_display) to act at once. The wait is asserted before the check, so a wakeup
+		 * between the two is not lost: it ends the wait at once.
 		 */
-		for (;;) {
-			now = mach_absolute_time();
-			deadline = then + window_span(now);     /* (a boost starting shortens it, under scion) */
-			if (now >= deadline) {
+		bool asleep = __atomic_load_n(&gov_display_asleep, __ATOMIC_ACQUIRE);
+		nanoseconds_to_absolutetime((uint64_t)(asleep ? 1000 : window_ms) * NSEC_PER_MSEC, &window);
+		deadline = then + window;
+		while ((now = mach_absolute_time()) < deadline) {
+			bool cur_asleep = __atomic_load_n(&gov_display_asleep, __ATOMIC_ACQUIRE);
+			if (cur_asleep != asleep) {
+				asleep = cur_asleep;
 				break;
 			}
 			(void)assert_wait_deadline((event_t)&boost_event, THREAD_UNINT, deadline);
-			if (!tried && boost_due(now)) {
+			if (__atomic_load_n(&gov_display_asleep, __ATOMIC_ACQUIRE) != asleep) {
+				(void)thread_wakeup_prim((event_t)&boost_event, FALSE, THREAD_AWAKENED);
+			} else if (!asleep && !tried && boost_due(now)) {
 				(void)thread_wakeup_prim((event_t)&boost_event, FALSE, THREAD_AWAKENED);
 			}
 			(void)thread_block(NULL);
 			now = mach_absolute_time();
-			if (ocpg_take_kick() && clusters[1].cur > ceiling_now(&clusters[1])) {
-				/* (ocp_guard=: a throttle's clip or the end of stage two: the M3s under it now, as cpufreq_update_policy) */
-				set_rate(&clusters[1], ceiling_now(&clusters[1]), ceiling_now(&clusters[1]));
+			cur_asleep = __atomic_load_n(&gov_display_asleep, __ATOMIC_ACQUIRE);
+			if (cur_asleep != asleep) {
+				asleep = cur_asleep;
+				break;
 			}
-			if (boost_due(now)) {
+			if (!asleep && boost_due(now)) {
 				/* (not woken by itself again this window: a request the APM refused waits for the next) */
 				tried = true;
 				boost(now);
 			}
-			ramp_check(mach_absolute_time());
 		}
 		measure(now - then > 0 ? now - then : 1);
-		absolutetime_to_nanoseconds(now - then, &ns);
-		span_ms = ns / NSEC_PER_MSEC;
 		then = now;
 		if (now - last_second >= second) {
 			last_second = now;
 			cool(&clusters[0]);
 			cool(&clusters[1]);
-			ocp_poll();
 		}
-		decide(&clusters[0], now, (uint32_t)span_ms);
-		decide(&clusters[1], now, (uint32_t)span_ms);
-		ramp_check(now);
-		if (log_seconds != 0 && now - last_log >= log_every) {
+		decide(&clusters[0], now);
+		decide(&clusters[1], now);
+		uint64_t eff_log = __atomic_load_n(&gov_display_asleep, __ATOMIC_ACQUIRE) ? log_every * 10 : log_every;
+		if (log_seconds != 0 && now - last_log >= eff_log) {
 			last_log = now;
 			absolutetime_to_nanoseconds(now - start, &ns);
 			summary(ns / NSEC_PER_SEC);
@@ -1920,7 +760,7 @@ cluster_setup(struct cluster *c, uint32_t asked_max, uint32_t asked_min, uint32_
 	char line[256];
 	int at;
 
-	c->n = hakios_acpm_dvfs_table(c->index, c->levels, uv, LEVELS_MOST, say);
+	c->n = gov_is_8895 ? 0 : hakios_acpm_dvfs_table(c->index, c->levels, uv, LEVELS_MOST, say);
 	if (c->n > 0) {
 		at = snprintf(line, sizeof(line), "cpufreq_gov: %s: the APM's table (DVFS %u), kHz/uV:", c->name, c->index);
 		for (uint32_t l = 0; l < c->n && at < (int)sizeof(line) - 20; l++) {
@@ -1946,13 +786,26 @@ cluster_setup(struct cluster *c, uint32_t asked_max, uint32_t asked_min, uint32_
 bool
 hakios_exynos_cpufreq_gov_start(void)
 {
+	char plat[32] = "";
+	DTEntry arm_io;
+	void const *prop = NULL;
+	unsigned int prop_size = 0;
+	bool is_8895 = (SecureDTLookupEntry(0, "/arm-io", &arm_io) == kSuccess &&
+	    SecureDTGetProperty(arm_io, "compatible", &prop, &prop_size) == kSuccess &&
+	    prop_size >= sizeof("samsung,exynos8895-io") &&
+	    strncmp((const char *)prop, "samsung,exynos8895-io", sizeof("samsung,exynos8895-io") - 1) == 0) ||
+	    (PE_parse_boot_arg_str("loader_platform", plat, sizeof(plat)) &&
+	    (strcmp(plat, "greatlte") == 0 || strcmp(plat, "dreamlte") == 0));
 	uint32_t on = 0, value = 0, lit_max = 0, lit_min = 0, big_max = 0, big_min = 0;
-	uint32_t touch_big = 1469000, touch_lit = 1690000, frame_big = 1261000;
+	uint32_t touch_big = is_8895 ? 1950000 : 1469000;
+	uint32_t touch_lit = is_8895 ? 1248000 : 1690000;
+	uint32_t frame_big = is_8895 ? 1690000 : 1261000;
 	thread_t thread;
 
 	if (!PE_parse_boot_argn("cpufreq_gov", &on, sizeof(on)) || on == 0) {
 		return false;
 	}
+	gov_is_8895 = is_8895;
 	if (PE_parse_boot_argn("cpufreq_gov_ms", &value, sizeof(value)) && value >= 20 && value <= 200) {
 		window_ms = value;
 	}
@@ -1979,27 +832,6 @@ hakios_exynos_cpufreq_gov_start(void)
 	if (PE_parse_boot_argn("gov_down", &value, sizeof(value)) && value >= 1 && value <= 50) {
 		down_windows = value;
 	}
-	if (PE_parse_boot_argn("gov_policy", &value, sizeof(value)) && value >= 1 && value <= 4) {
-		gov_policy = value;
-	}
-	(void)PE_parse_boot_argn("gov_stat", &gov_stat, sizeof(gov_stat));
-	(void)PE_parse_boot_argn("gov_wake", &gov_wake, sizeof(gov_wake));
-	(void)PE_parse_boot_argn("ocp_guard", &ocpg_mode, sizeof(ocpg_mode));
-	(void)PE_parse_boot_argn("ocp_guard_flags", &ocpg_flags, sizeof(ocpg_flags));
-	ocpg_mode = MIN(ocpg_mode, 4u);
-	if (ocpg_mode >= 2) {
-		/*
-		 * Levels 2-4 read the M3's OCP registers (S3_0_C15_C12_7 and four more). Samsung's own Exynos 9810 kernel never does:
-		 * exynos-ocp.c is built only with CONFIG_EXYNOS_OCP (drivers/soc/samsung/Makefile 49, Kconfig 162-167, "default n"),
-		 * and every 9810 config has it off (exynos9810-starlte_defconfig "# CONFIG_EXYNOS_OCP is not set", the stock
-		 * 4.9.118 config the same). On this SoC the driver is dead code; the 9820 (M4) driver that is built reaches the block
-		 * by MMIO (GCU_BASE_ADDR 0x1E4C0000), not these encodings. The first such read stopped the core for good on two S9s
-		 * (16.5: dab99986; 27: T3, 18 Nov 2026): it does not return, so nothing here can recover from it. Not done again.
-		 */
-		say("cpufreq_gov: ocp_guard=%u asked: levels 2-4 are retired (the M3's OCP registers: Samsung's 9810 kernel never "
-		    "reads them, and here the first read never returns); level 1, observing only\n", ocpg_mode);
-		ocpg_mode = 1;
-	}
 	if (boost_ms == 0) {
 		touch_big = touch_lit = 0;
 	}
@@ -2011,88 +843,47 @@ hakios_exynos_cpufreq_gov_start(void)
 	}
 	nanoseconds_to_absolutetime((uint64_t)boost_ms * NSEC_PER_MSEC, &boost_span);
 	nanoseconds_to_absolutetime((uint64_t)frame_ms * NSEC_PER_MSEC, &frame_span);
-	nanoseconds_to_absolutetime((uint64_t)BURST_MS * NSEC_PER_MSEC, &burst_span);
-	nanoseconds_to_absolutetime((uint64_t)LATE_MS * NSEC_PER_MSEC, &late_span);
-	nanoseconds_to_absolutetime((uint64_t)MOVING_MS * NSEC_PER_MSEC, &moving_span);
-	nanoseconds_to_absolutetime((uint64_t)HOLD_MS * NSEC_PER_MSEC, &hold_span);
+	if (is_8895) {
+		nanoseconds_to_absolutetime(55ull * NSEC_PER_MSEC, &frame_gap_max);
+	}
 	if (!hakios_acpm_init(say)) {
 		say("cpufreq_gov: no ACPM: not started (and the fixed rates not set either)\n");
 		return true;
 	}
-	clusters[0] = (struct cluster){ .name = "lit", .zone = "kern.hakios.temp.little_mc", .tmu_zone = 1, .index = 2, .affinity = 0,
-		                        .control_mc = 76000, .dt_min = 455000, .dt_max = 1950000, .dt_levels = lit_dt,
-		                        .n_dt_levels = sizeof(lit_dt) / sizeof(lit_dt[0]) };
-	clusters[1] = (struct cluster){ .name = "big", .zone = "kern.hakios.temp.big_mc", .tmu_zone = 0, .index = 3, .affinity = 1,
-		                        .control_mc = 83000, .dt_min = 650000, .dt_max = 2314000, .dt_levels = big_dt,
-		                        .n_dt_levels = sizeof(big_dt) / sizeof(big_dt[0]) };
-	value = 0;
-	if (PE_parse_boot_argn("cpufreq_ocp_regs", &value, sizeof(value)) && value != 0) {
-		/* retired: Samsung's 9810 kernel never touches these registers (CONFIG_EXYNOS_OCP off); here the first read never returned */
-		say("cpufreq_gov: cpufreq_ocp_regs=%u ignored: the M3's OCP registers are not read on this SoC\n", value);
+	if (is_8895) {
+		hot_cut_mc = 85000;
+		clusters[0] = (struct cluster){ .name = "lit", .zone = "kern.hakios.temp.little_mc", .tmu_zone = 1,
+			                        .index = 0x0B040003u, .affinity = 1, .control_mc = 76000,
+			                        .dt_min = 455000, .dt_max = 1690000, .dt_levels = lit_8895_dt,
+			                        .n_dt_levels = sizeof(lit_8895_dt) / sizeof(lit_8895_dt[0]) };
+		clusters[1] = (struct cluster){ .name = "big", .zone = "kern.hakios.temp.big_mc", .tmu_zone = 0,
+			                        .index = 0x0B040002u, .affinity = 0, .control_mc = 80000,
+			                        .dt_min = 741000, .dt_max = 2314000, .dt_levels = big_8895_dt,
+			                        .n_dt_levels = sizeof(big_8895_dt) / sizeof(big_8895_dt[0]) };
+	} else {
+		clusters[0] = (struct cluster){ .name = "lit", .zone = "kern.hakios.temp.little_mc", .tmu_zone = 1,
+			                        .index = 2, .affinity = 0, .control_mc = 81000,
+			                        .dt_min = 455000, .dt_max = 1950000, .dt_levels = lit_dt,
+			                        .n_dt_levels = sizeof(lit_dt) / sizeof(lit_dt[0]) };
+		clusters[1] = (struct cluster){ .name = "big", .zone = "kern.hakios.temp.big_mc", .tmu_zone = 0,
+			                        .index = 3, .affinity = 1, .control_mc = 84000,
+			                        .dt_min = 650000, .dt_max = 2314000, .dt_levels = big_dt,
+			                        .n_dt_levels = sizeof(big_dt) / sizeof(big_dt[0]) };
 	}
-	ocp_regs = 0;
-	value = 0;
-	if (PE_parse_boot_argn("cpufreq_ocp", &value, sizeof(value)) && value != 0) {
-		ocp_on = ocp_pmic();
-	}
-	value = 0;
-	if (ocp_on && PE_parse_boot_argn("cpufreq_gov_big_oc", &value, sizeof(value)) && value > OCP_QUAD_KHZ) {
-		big_oc = MIN(value, OCP_OC_MOST);
-		clusters[1].dt_max = MAX(clusters[1].dt_max, big_oc);
-		say("cpufreq_gov: cpufreq_gov_big_oc: the M3s up to %u kHz however many run -- past Samsung's limits\n", big_oc);
-	}
-	if (ocp_on) {
-		value = 0;
-		if (PE_parse_boot_argn("cpufreq_gov_big_single", &value, sizeof(value)) && value != 0) {
-			big_single = MIN(value, OCP_OC_MOST);
-		}
-		value = 0;
-		if (PE_parse_boot_argn("cpufreq_gov_big_dual", &value, sizeof(value)) && value != 0) {
-			big_dual = MIN(value, OCP_OC_MOST);
-		}
-		value = 0;
-		if (PE_parse_boot_argn("cpufreq_gov_big_quad", &value, sizeof(value)) && value != 0) {
-			big_quad = MIN(value, OCP_OC_MOST);
-		}
-		clusters[1].dt_max = MAX(clusters[1].dt_max, MAX(big_single, MAX(big_dual, big_quad)));
-		say("cpufreq_gov: the M3s by how many are busy: one %u, two %u, three or four %u kHz%s\n", big_single, big_dual,
-		    big_quad, big_quad > OCP_QUAD_KHZ || big_dual > OCP_DUAL_KHZ ? " -- past Samsung's limits" : "");
-	}
-	/*
-	 * The A55s: the APM's table has 2002000/1118750 uV over Samsung's policy top 1950000 (min-/max-freq in the star2lte
-	 * tree); cpufreq_gov_lit_max=2002000 takes it. The level must be in the APM's table, as every rate here is.
-	 */
-	clusters[0].dt_max = 2002000;
-	cluster_setup(&clusters[0], lit_max, lit_min, 1794000, 1053000);
-	/* (with OCP: up to the busy-count limits above, or cpufreq_gov_big_oc's) */
-	cluster_setup(&clusters[1], big_max, big_min,
-	    !ocp_on ? 1794000 : big_oc != 0 ? big_oc : MAX(big_single, MAX(big_dual, big_quad)), 650000);
-	if (big_oc != 0 && clusters[1].levels[level_at_most(&clusters[1], big_oc)] != big_oc) {
-		big_oc = clusters[1].levels[level_at_most(&clusters[1], big_oc)];
-	}
+	cluster_setup(&clusters[0], lit_max, lit_min, is_8895 ? 1690000 : 1794000, is_8895 ? 455000 : 1053000);
+	cluster_setup(&clusters[1], big_max, big_min, is_8895 ? 2314000 : 1794000, is_8895 ? 741000 : 650000);
 	clusters[0].touch_khz = touch_lit;
 	clusters[1].touch_khz = touch_big;
 	clusters[1].frame_khz = frame_big;
-	clusters[0].scion_touch = scion_soc.lit_touch;
-	clusters[1].scion_touch = scion_soc.big_touch;
-	clusters[0].scion_safe = scion_soc.lit_safe;
-	clusters[1].scion_safe = scion_soc.big_safe;
-	clusters[1].burst = true;
-	clusters[0].res_khz[0] = clusters[0].res_khz[1] = clusters[0].res_khz[2] = clusters[0].res_khz[3] = 1053001;
-	clusters[1].res_khz[0] = 1261000;
-	clusters[1].res_khz[1] = 1469000;
-	clusters[1].res_khz[2] = 1794000;
-	clusters[1].res_khz[3] = 1794001;
 	for (int i = 0; i < 2; i++) {
 		struct cluster *c = &clusters[i];
 		uint32_t found = 0;
-		int e = hakios_acpm_dvfs_get(c->index, &found);
+		int e = is_8895 ? 0 : hakios_acpm_dvfs_get(c->index, &found);
 
 		c->cur = e == 0 ? found : 0;
-		say("cpufreq_gov: %s (DVFS %u): %u to %u kHz, now %u kHz (%d)%s\n", c->name, c->index, c->floor, c->ceiling,
-		    c->cur, e, i != 1 ? "" : big_oc != 0 ? "; OCP on, past Samsung: any number of M3s online; 1794000 without temperatures" :
-		    ocp_on ? "; OCP on: by M3s online 1-2 2314000, 3-4 1924000 (star2lte); 1794000 without temperatures" :
-		    "; and by M3s online: 1-2 2314000, 3-4 1794000; 1794000 without temperatures");
+		say("cpufreq_gov: %s (DVFS 0x%x): %u to %u kHz, now %u kHz (%d)%s\n", c->name, c->index, c->floor, c->ceiling,
+		    c->cur, e, i == 1 ? (is_8895 ? "; and by big active cores: 1-2 2314000, 3-4 1950000; 1794000 without temperatures" :
+		    "; and by big active cores: 1-2 2314000, 3-4 1794000; 1794000 without temperatures") : "");
 		if (c->cur == 0) {
 			/* (not said: the ceiling is asked for, and from then on the rate is the one asked for) */
 			set_rate(c, c->levels[level_at_most(c, c->ceiling)], c->ceiling);
@@ -2100,21 +891,27 @@ hakios_exynos_cpufreq_gov_start(void)
 	}
 	say("cpufreq_gov: every %u ms, the busiest core %u%% busy wanted, down after %u windows; cooling from %d C (big), %d C "
 	    "(lit), the lowest level from %d C; a line every %u s\n", window_ms, target_load, down_windows,
-	    clusters[1].control_mc / 1000, clusters[0].control_mc / 1000, HOT_CUT_MC / 1000, log_seconds);
+	    clusters[1].control_mc / 1000, clusters[0].control_mc / 1000, hot_cut_mc / 1000, log_seconds);
 	say("cpufreq_gov: boosts: touch big %u lit %u kHz for %u ms after the last finger event; frames big %u kHz while one "
 	    "came in the last %u ms; %u%% busy or more: the touch-boost rate at once; all within the ceilings above\n",
 	    boost_ms ? touch_big : 0, boost_ms ? touch_lit : 0, boost_ms, frame_ms ? frame_big : 0, frame_ms, SATURATED);
-	say("cpufreq_gov: policy %u (kern.hakios.gov_policy; 3 scion, 2 scion without parking)\n", gov_policy);
-	if (ocpg_mode != 0 && (ocp_on || ocp_regs != 0)) {
-		say("cpufreq_gov: ocp_guard: not with cpufreq_ocp or cpufreq_ocp_regs (two drivers of one block): off\n");
-		ocpg_mode = 0;
-	}
-	ocpg_start();
 	if (kernel_thread_start(gov_thread, NULL, &thread) != KERN_SUCCESS) {
 		say("cpufreq_gov: no thread: the rates stay as they are\n");
 		return true;
 	}
 	thread_deallocate(thread);
 	__atomic_store_n(&gov_running, true, __ATOMIC_RELEASE);
+	if (is_8895) {
+		vm_offset_t pmu = ml_io_map(0x16480000UL, 0x3000);
+		if (pmu != 0) {
+			uint32_t cseq = *(volatile uint32_t *)(pmu + 0x0200);
+			uint32_t arm0 = *(volatile uint32_t *)(pmu + 0x2008);
+			uint32_t kfc0 = *(volatile uint32_t *)(pmu + 0x2808);
+			say("exynos8895: pmu: CENTRAL_SEQ_CFG=%#x ARM_CORE0_OPT=%#x KFC_CORE0_OPT=%#x\n",
+			    cseq, arm0, kfc0);
+		}
+	}
 	return true;
 }
+
+void hakios_exynos_cpufreq_fingers(__unused unsigned n) {}

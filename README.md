@@ -9,13 +9,13 @@ iOS 16.5 port for the **Samsung Galaxy S8 (`SM-G950F` / `dreamlte`, Exynos 8895,
 
 | Area | State | Details |
 |---|---|---|
-| **Boot to Home Screen** | **Works (iOS 16.5)** | Boots to SpringBoard Home Screen, Settings → General → About, and Spotlight / Emoji keyboard (~15–20 min on boot clocks) |
-| **CPU / SMP** | **Works** | All 8 cores online (`hw.ncpu = 8`, `hw.activecpu = 8` via `< 4 GB` PSCI trampoline); `exynos_acpm` / `cpufreq` in progress |
+| **Boot to Home Screen** | **Works (16.5) / In progress (16.7.16)** | iOS `16.5` (`20F66`) reaches SpringBoard Home Screen on CPU rendering; `16.7.16` (`20H392`) with `mali=9` reaches the Apple logo and stalls/resprings in userland services |
+| **CPU / SMP** | **Works** | All 8 cores online (`hw.ncpu = 8`, `hw.activecpu = 8` via `< 4 GB` PSCI trampoline); `exynos_acpm` / `cpufreq` / `tmu` adapted for Exynos 8895 |
 | **Memory** | **Works** | 2 GiB high-bank RAM (`0x80000000` at `0x880000000`, `dram-size = 0x80000000`) |
 | **Storage** | **Works** | Native UFS (`ufs_SYSTEM` APFS root) + `ramfs` `/private/var` |
-| **Display** | **Works (CPU)** | `1440×2960` (`1125×2313` @3x) via `MiniIOMobileFramebuffer` (software rendering) |
+| **Display** | **Works** | `1440×2960` (`1125×2313` @3x) via `exynos_dpu` + `s6e3ha8` (`fb_flip=1` 3-buffer page flip, `panel=1`) |
 | **Touch + Buttons** | **Works** | `s6sy761` touchscreen (`hsi2c_23` / `USI09`) and `exynos_keys` (Power, Volume Up/Down, Bixby) |
-| **GPU (Mali-G71 MP20)** | In progress | OpenGL ES / Metal via Panfrost planned |
+| **GPU (Mali-G71 MP20)** | **In progress** | `mali=9` powers all 20 cores, passes GPU test jobs, and `backboardd` initializes `hakios-gl` (Mesa `25.0.7` Panfrost `libOSMesa.8.dylib`); `20H392` Home Screen bring-up pending |
 | **Wi-Fi / BT / Audio** | Not started | `bcm4361` Wi-Fi/BT and `abox` / `cs47l93` audio pending |
 
 ---

@@ -1,14 +1,13 @@
-#define HAKIOS_SOC_FIXED
 /*
  * The Galaxy S9's battery (starlte, Exynos 9810): its fuel gauge and charger, both blocks of a Maxim MAX77705 on the I2C
  * of USI03 of the CMGP block (HSI2C at 0x14360000), read every few seconds and handed to iOS's power source through
  * hakios_battery_report() (drivers/power/hakios.battery.c). Only with boot-arg max77705=1: every address below belongs
  * to this phone.
  *
- * THIS DRIVER ONLY READS THE CHIP, with two exceptions that are off by default (max77705_wdt=1, below, and the charger
- * guard, max77705_chg=2, hakios.max77705_guard.h). The MAX77705 is the phone's charger: a wrong write there changes how the battery is charged. Nothing else is written to it, not even the latches its interrupt handler would clear on Android (the interrupt
+ * THIS DRIVER ONLY READS THE CHIP, but for the charger's two currents (charger_tune, max77705_chg=0 to leave them). The
+ * MAX77705 is the phone's charger: a wrong write there changes how the battery is charged. Nothing is written to it, not even the latches its interrupt handler would clear on Android (the interrupt
  * registers are not read at all: reading them clears them). What is written is the bus's own: the clock gates of
- * CMGP's USI03, its mode word, the controller (drivers/soc/exynos/hakios.exynos_hsi2c.c).
+ * CMGP's USI03, its mode word, the controller (drivers/core/hakios.exynos_hsi2c.c).
  *
  *   the fuel gauge, 0x36: 16-bit registers, little-endian
  *     0x00 status (bit 3: no battery), 0x05 RepCap and 0x35 FullCapRep (1 mAh), 0x06 RepSOC (1/256 %),
@@ -37,24 +36,6 @@
  *   4  read the chip's revision, the gauge and the charger once
  *   5  report every 5 seconds (the default)
  *
- * Boot-arg max77705_diag=1 (read-only, off by default): for the charging and the power measurements, at step 4 and with
- * every 5-minute line, the charger's own state as it is, raw: CHG_INT_OK and DETAILS_00-03 (0xB2-0xB6) and CNFG_00-14
- * (0xB7-0xC5), with what the Android driver names in them (CNFG_00 [3:0] the mode, bit 4 WDTEN, the charger's watchdog;
- * DETAILS_00 [6:5] CHGIN_DTLS, 3 a valid input; DETAILS_01 [3:0] CHG_DTLS, [6:4] BAT_DTLS; DETAILS_02 [3:0] BYP_DTLS;
- * CNFG_02 [5:0] the fast-charge current, 50 mA a step; CNFG_09 [6:0] the input's limit). 0xB0 (CHG_INT) is not read:
- * reading it clears it. Boot-arg max77705_fg_s=S (5 to 600, read-only): a short gauge line every S seconds (rounded to
- * the 5 s poll) with AvgCurrent (0x0B) and QH (0x4D, the raw coulomb counter, to difference) besides Current,
- * for a drain measured over minutes rather than read off a percentage.
- *
- * Boot-arg max77705_wdt=1 (off by default; the one write to the charger, given its go by the phone's owner on 7 November):
- * the charger's watchdog kicked, as Samsung's driver kicks it at every health poll (max77705_chg_set_wdtmr_kick()). On
- * this kernel the charger was seen to stop charging within five minutes of every boot on USB ("charging" at about 1 A,
- * then "on a charger, not charging" for the rest of the run): S-Boot leaves the watchdog on (CNFG_00 0xB7 bit 4, WDTEN)
- * and Android's driver keeps it fed; nothing here did. Every 30 s, and only while CNFG_00 reads WDTEN set: CNFG_06 (0xBD)
- * read, its bits [1:0] (WDTCLR) set to 01, the rest as read, written back. Nothing else: not WDTEN, not a current, a
- * voltage, CHGPROT or the mode. Kicked rather than switched off, the watchdog still stops the charging if this kernel
- * hangs. The log: the first kick with both registers, then a count with every 5-minute line.
- *
  * Boot-arg max77705_ipclk=MHz: the HSI2C's input clock, if step 1 says it is not the 200 MHz Android sets (the device
  * tree's default-clk); the bus's timing is worked out from it. (CMGP's mux, +0x1018 bit 0, picks the RCO oscillator at
  * 0 and CMGP's bus clock at 1; the divider is +0x1814 [3:0].)
@@ -63,6 +44,7 @@
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_time.h>
@@ -75,12 +57,28 @@
 #include <sys/hakios.exynos_hsi2c.h>
 #include <sys/hakios.input.h>
 #include <sys/systm.h>
-#include <sys/hakios.exynos_soc.h>
-#include <sys/hakios.log.h>
-#include <sys/hakios.xnu.h>
-#include "hakios.dev_strict.h"
+
+extern kern_return_t thread_terminate(thread_t thread);
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern void delay(int usec);
 
 /* (every line to the loader's log as well, as the other drivers do: see hakios.buttons.c) */
+extern void loader_log_line(const char *line);
+
+static int say(const char *format, ...) __printflike(1, 2);
+
+static int
+say(const char *format, ...)
+{
+	char line[400];
+	va_list list;
+
+	va_start(list, format);
+	vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	loader_log_line(line);
+	return printf("%s", line);
+}
 
 #define PMIC            0x66
 #define CHARGER         0x69
@@ -91,23 +89,13 @@
 #define FG_REPSOC       0x06
 #define FG_VCELL        0x09
 #define FG_CURRENT      0x0A
-#define FG_AVGCURRENT   0x0B
-#define FG_QH           0x4D
 #define FG_CYCLES       0x17
 #define FG_FULLCAPREP   0x35
 #define CHG_INT_OK      0xB2
 #define CHG_DTLS_01     0xB4
-#define CHG_CNFG_00     0xB7            /* bit 4 WDTEN: the charger's watchdog on */
-#define CHG_CNFG_06     0xBD            /* [1:0] WDTCLR: 01 kicks the watchdog (max77705_wdt=1) */
-#define CHG_WDTEN       (1u << 4)
-#define CHG_WDTCLR_MASK 0x03u
-#define CHG_WDTCLR      0x01u
-#define WDT_KICK_POLLS  6               /* every 30 s at the 5 s poll */
-#define CHG_DIAG_FIRST  0xB2            /* CHG_INT_OK: max77705_diag reads from here (not 0xB0, CHG_INT: read clears) */
-#define CHG_DIAG_LAST   0xC5            /* CNFG_14 */
 
 
-#define ADC_PA          EXYNOS_ADC_PA
+#define ADC_PA          0x14230000UL
 #define ADC_CON1        0x00
 #define ADC_CON2        0x04
 #define ADC_DAT         0x08
@@ -148,25 +136,29 @@ static const struct battery_board {
 	{ "starlte", 2967, temp_adc, temp_data, sizeof(temp_adc) / sizeof(temp_adc[0]) },
 	{ "star2lte", 3303, star2lte_temp_adc, temp_data, sizeof(star2lte_temp_adc) / sizeof(star2lte_temp_adc[0]) },
 	{ "crownlte", 3753, crownlte_temp_adc, crownlte_temp_data, sizeof(crownlte_temp_adc) / sizeof(crownlte_temp_adc[0]) },
+	{ "greatlte", 3300, temp_adc, temp_data, sizeof(temp_adc) / sizeof(temp_adc[0]) },
+	{ "dreamlte", 3000, temp_adc, temp_data, sizeof(temp_adc) / sizeof(temp_adc[0]) },
 };
 _Static_assert(sizeof(star2lte_temp_adc) / sizeof(star2lte_temp_adc[0]) == sizeof(temp_data) / sizeof(temp_data[0]),
     "the S9+'s table has the S9's temperatures");
 _Static_assert(sizeof(crownlte_temp_adc) / sizeof(crownlte_temp_adc[0]) ==
     sizeof(crownlte_temp_data) / sizeof(crownlte_temp_data[0]), "the Note9's table is in pairs");
 static const struct battery_board *board = &battery_boards[0];
+static bool is_greatlte;
 static vm_offset_t adc;
 #define POLL_MS         5000
+extern bool hakios_panel_asleep(void);
 
 static struct hakios_hsi2c bus = {
 	.name = "max77705",
-	.regs_pa = EXYNOS_CMGP_USI03_HSI2C_PA,                  /* hsi2c@14360000: USI03 of CMGP */
-	.usi_mode_pa = EXYNOS_CMGP_USI03_MODE_PA,              /* usi@14212030: its mode word */
-	.cmu_pa = EXYNOS_CMU_CMGP_PA, .cmu_size = 0x4000,       /* CMU_CMGP */
+	.regs_pa = 0x14360000,                  /* hsi2c@14360000: USI03 of CMGP */
+	.usi_mode_pa = 0x14212030,              /* usi@14212030: its mode word */
+	.cmu_pa = 0x14200000, .cmu_size = 0x4000,       /* CMU_CMGP */
 	/* GATE_CLK_USI_CMGP03 (the divider's source), USI_CMGP03 IPCLK and PCLK, its RSTnSYNC: as the touch's bus */
 	.gates = { 0x2014, 0x20A8, 0x20AC, 0x2074 }, .ngates = 4,
 	.qch = 0x3050, .div = 0x1814, .mux = 0x1018,
 	.pins_pa = 0,                           /* GPM14-0 and GPM15-0: the boot loader talks to the chip, they are set */
-	.ipclk_mhz = 400, .bus_hz = 400000,       /* CMU divider 0 on the 400 MHz branch */
+	.ipclk_mhz = 400, .bus_hz = 400000,       /* seen on the phone, 1 November: CMU divider 0 on the 400 MHz branch */
 };
 
 /* The bus is the battery's and the motor's (max77705_haptic=1): one transfer at a time, whoever asks. */
@@ -314,8 +306,16 @@ battery_read(struct hakios_battery_state *b)
 		b->percent_hundredths = 10000;
 	}
 	b->voltage_uv = (int32_t)((uint64_t)vcell * 78125 / 1000);
-	b->current_ua = (int32_t)current * 3125 / 10;
-	b->temperature_hundredths = battery_temperature(&last_adc);    /* (the thermistor's: see the top of this file) */
+	b->current_ua = is_greatlte ? (int32_t)current * 15625 / 100 : (int32_t)current * 3125 / 10;
+	if (is_greatlte) {
+		uint16_t fg_temp = 0;
+
+		b->temperature_hundredths = read16(GAUGE, 0x08, &fg_temp) == 0 ?
+		    (int32_t)((int16_t)fg_temp) * 100 / 256 : 2500;
+		last_adc = (int)fg_temp;
+	} else {
+		b->temperature_hundredths = battery_temperature(&last_adc);    /* (the thermistor's: see the top of this file) */
+	}
 	b->present = !(status & (1u << 3));
 	b->external = (ok & (3u << 5)) != 0;           /* the USB input or the wireless one */
 	switch (dtls & 0xf) {
@@ -329,8 +329,8 @@ battery_read(struct hakios_battery_state *b)
 		b->status = b->external ? 3 : 2;        /* not charging, discharging */
 		break;
 	}
-	b->charge_uah = (int32_t)cap * 1000;
-	b->full_uah = (int32_t)full * 1000;
+	b->charge_uah = is_greatlte ? (int32_t)cap * 500 : (int32_t)cap * 1000;
+	b->full_uah = is_greatlte ? (int32_t)full * 500 : (int32_t)full * 1000;
 	b->design_uah = (int32_t)board->design_mah * 1000;
 	b->cycles = cycles / 100;
 	b->usb_type = b->external ? 2 : 0;
@@ -380,7 +380,8 @@ say_state(const char *when, const struct hakios_battery_state *b)
 #define VBUS_LOWS               2               /* readings in a row before VBUS counts as gone */
 
 extern void hakios_usb_gadget_vbus(bool present);
-static bool usbsw_running;
+extern void hakios_usb_diag_append(const char *s);
+static bool usbsw_running, is_max77865;
 static volatile uint32_t usbsw_test_ms;         /* the console's usb unplug/muic: how long */
 static volatile bool usbsw_test_tell;           /* usb unplug, usb vbus: VBUS taken as gone meanwhile */
 static volatile bool usbsw_test_open;           /* usb unplug, usb muic: the switch open meanwhile */
@@ -390,6 +391,15 @@ static volatile bool usbsw_want_close;          /* hakios_max77705_usb_close */
 static uint32_t
 usbsw_write(uint8_t value)
 {
+	if (is_max77865) {
+		uint8_t wc[2] = { 0x15, 0x00 }, w[2] = { 0x19, value };
+		uint32_t e;
+		lck_mtx_lock(bus_lock);
+		(void)hakios_hsi2c_message(&bus, MUIC, false, wc, 2, true);
+		e = hakios_hsi2c_message(&bus, MUIC, false, w, 2, true);
+		lck_mtx_unlock(bus_lock);
+		return e;
+	}
 	uint8_t w1[3] = { OPCODE_WRITE, OPCODE_CTRL1_W, value }, w2[2] = { OPCODE_WRITE_END, 0 };
 	uint32_t e;
 
@@ -406,6 +416,11 @@ usbsw_write(uint8_t value)
 static int
 usbsw_read(void)
 {
+	if (is_max77865) {
+		uint8_t v = 0;
+		if (read8(MUIC, 0x19, &v) == 0) return v;
+		return -1;
+	}
 	uint8_t w1[2] = { OPCODE_WRITE, OPCODE_CTRL1_R }, w2[2] = { OPCODE_WRITE_END, 0 }, answer[2] = { 0, 0 };
 	uint32_t e;
 
@@ -499,7 +514,7 @@ usbsw_thread(__unused void *arg, __unused wait_result_t result)
 			}
 			usbsw_say("after the test");
 		}
-		if (read8(MUIC, MUIC_BC_STATUS, &bc) == 0) {
+		if (read8(MUIC, is_max77865 ? 0x0D : MUIC_BC_STATUS, &bc) == 0) {
 			bool now = (bc & BC_VBUS) != 0;
 
 			if (now) {
@@ -598,7 +613,7 @@ hakios_max77705_usb_console(const char *arg)
 #define TOP                     0x66
 #define MAINCTRL1               0x02
 #define MCONFIG                 0x10
-#define PWM_PA                  EXYNOS_PWM_PA
+#define PWM_PA                  0x10510000UL
 #define PWM_TCFG0               0x00
 #define PWM_TCFG1               0x04
 #define PWM_TCON                0x08
@@ -611,8 +626,8 @@ hakios_max77705_usb_console(const char *arg)
 #define PWM_PERIOD_NS           48828u
 #define PWM_MAX_DUTY_NS         34179u
 #define OSC_HZ                  26000000u
-#define CMU_PERIC0_PA           EXYNOS_CMU_PERIC0_PA
-#define GPIO_PERIC0_PA          EXYNOS_GPIO_PERIC0_PA
+#define CMU_PERIC0_PA           0x10400000UL
+#define GPIO_PERIC0_PA          0x10430000UL
 #define GPP3                    0x060           /* pin 1: the PWM's output (function 2) */
 #define GPG1                    0x0A0           /* pin 7: the motor's boost, an output held high */
 #define HAPTIC_ACTIVE_US        30000
@@ -663,10 +678,17 @@ motor_bits(uint8_t reg, uint8_t mask, uint8_t value)
 	return ok;
 }
 
-static void
-pwm_duty(uint32_t strength)                     /* 0 (50 %, still) to 10000 (70 %) */
+static uint32_t
+pwm_max_duty_ns(void)
 {
-	uint32_t duty_ns = PWM_PERIOD_NS / 2 + (PWM_MAX_DUTY_NS - PWM_PERIOD_NS / 2) * strength / 10000;
+	return is_greatlte ? 41503u : PWM_MAX_DUTY_NS;
+}
+
+static void
+pwm_duty(uint32_t strength)                     /* 0 (50 %, still) to 10000 (max duty) */
+{
+	uint32_t max_duty = pwm_max_duty_ns();
+	uint32_t duty_ns = PWM_PERIOD_NS / 2 + (max_duty - PWM_PERIOD_NS / 2) * strength / 10000;
 	uint32_t duty = (uint32_t)(((uint64_t)duty_ns * pwm_count + PWM_PERIOD_NS / 2) / PWM_PERIOD_NS);
 
 	*(volatile uint32_t *)(pwm + PWM_TCNTB1) = pwm_count - 1;
@@ -727,8 +749,11 @@ haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			peak = v > peak ? v : peak;
 		}
 		if (peak > HAPTIC_SILENT_BELOW) {
-			heard_us = now_us();
 			heard_peak = peak;
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
+			heard_us = now_us();
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
+			(void)thread_wakeup_prim((event_t)&heard_us, FALSE, THREAD_AWAKENED);
 		}
 	}
 	return error;
@@ -742,23 +767,8 @@ haptic_open(__unused dev_t dev, __unused int flags, __unused int type, __unused 
 	return 0;
 }
 
-/*
- * hakios_dev_strict=1 (drivers/core/hakios.platform.c): /dev/hakios-haptic is opened only by root and by
- * HakiosAudio.driver in the audio server (audio_plugin.c)
- */
-static const char *const haptic_open_programs[] = { "/usr/sbin/mediaserverd", "/usr/libexec/audiomxd", NULL };
-
-static int
-haptic_open_strict(dev_t dev, int flags, int type, struct proc *p)
-{
-	if (hakios_dev_open_check("/dev/hakios-haptic", haptic_open_programs) != 0) {
-		return EPERM;
-	}
-	return haptic_open(dev, flags, type, p);
-}
-
 static const struct cdevsw haptic_cdevsw = {
-	.d_open = haptic_open_strict, .d_close = haptic_open, .d_read = eno_rdwrt, .d_write = haptic_write,
+	.d_open = haptic_open, .d_close = haptic_open, .d_read = eno_rdwrt, .d_write = haptic_write,
 	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
 };
@@ -766,7 +776,10 @@ static const struct cdevsw haptic_cdevsw = {
 static void
 haptic_thread(__unused void *arg, __unused wait_result_t result)
 {
-	for (unsigned tick = 1;; tick++) {
+	uint64_t last_log_us = now_us();
+	uint32_t last_buzzes = 0;
+
+	for (;;) {
 		uint64_t now = now_us();
 		bool wanted = heard_us != 0 && now - heard_us < HAPTIC_ACTIVE_US;
 
@@ -782,10 +795,22 @@ haptic_thread(__unused void *arg, __unused wait_result_t result)
 		} else {
 			motor_still();
 		}
-		if (tick % (60 * 500) == 0) {
-			say("max77705: haptic: a minute: %u buzzes, %u cut at %u ms\n", buzzes, capped, HAPTIC_MAX_MS);
+		if (buzzes != last_buzzes && now - last_log_us >= 60000000ull) {
+			say("max77705: haptic: %u buzzes, %u cut at %u ms\n", buzzes, capped, HAPTIC_MAX_MS);
+			last_buzzes = buzzes;
+			last_log_us = now;
 		}
-		delay_for_interval(2, NSEC_PER_MSEC);
+		if (wanted || motor_on) {
+			delay_for_interval(2, NSEC_PER_MSEC);
+		} else {
+			assert_wait((event_t)&heard_us, THREAD_UNINT);
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
+			if (heard_us != 0 && now_us() - heard_us < HAPTIC_ACTIVE_US) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
+		}
 	}
 }
 
@@ -797,22 +822,28 @@ haptic_start(void)
 	thread_t thread;
 	int major;
 
-	pwm = ml_io_map(PWM_PA, 0x1000);
-	peric0_gpio = ml_io_map(GPIO_PERIC0_PA, 0x1000);
-	peric0_cmu = ml_io_map(CMU_PERIC0_PA, 0x4000);
-	if (!pwm || !peric0_gpio || !peric0_cmu) {
+	pwm = ml_io_map(is_greatlte ? 0x104C0000UL : PWM_PA, 0x1000);
+	peric0_gpio = ml_io_map(is_greatlte ? 0x104D0000UL : GPIO_PERIC0_PA, 0x1000);
+	peric0_cmu = is_greatlte ? 0 : ml_io_map(CMU_PERIC0_PA, 0x4000);
+	if (!pwm || !peric0_gpio || (!is_greatlte && !peric0_cmu)) {
 		say("max77705: haptic: the PWM or its pins could not be mapped\n");
 		return;
 	}
-	*(volatile uint32_t *)(peric0_cmu + 0x2044) |= (1u << 20) | (1u << 21);
-	*(volatile uint32_t *)(peric0_cmu + 0x3010) |= 3u;
-	{
-		volatile uint32_t *con = (volatile uint32_t *)(peric0_gpio + GPP3);
+	if (is_greatlte) {
+		volatile uint32_t *con = (volatile uint32_t *)(peric0_gpio + 0x000); /* gpd0-5: TOUT1 */
 
-		*con = (*con & ~(0xfu << 4)) | (2u << 4);                       /* gpp3-1: TOUT1 */
-		con = (volatile uint32_t *)(peric0_gpio + GPG1);
-		*(volatile uint32_t *)(peric0_gpio + GPG1 + 4) |= 1u << 7;      /* gpg1-7 high ... */
-		*con = (*con & ~(0xfu << 28)) | (1u << 28);                     /* ... an output */
+		*con = (*con & ~(0xfu << 20)) | (2u << 20);
+	} else {
+		*(volatile uint32_t *)(peric0_cmu + 0x2044) |= (1u << 20) | (1u << 21);
+		*(volatile uint32_t *)(peric0_cmu + 0x3010) |= 3u;
+		{
+			volatile uint32_t *con = (volatile uint32_t *)(peric0_gpio + GPP3);
+
+			*con = (*con & ~(0xfu << 4)) | (2u << 4);                       /* gpp3-1: TOUT1 */
+			con = (volatile uint32_t *)(peric0_gpio + GPG1);
+			*(volatile uint32_t *)(peric0_gpio + GPG1 + 4) |= 1u << 7;      /* gpg1-7 high ... */
+			*con = (*con & ~(0xfu << 28)) | (1u << 28);                     /* ... an output */
+		}
 	}
 	/* channel 1's clock as it is set (timers 0 and 1 share the prescaler: left alone), its own divider 1 */
 	tcfg0 = *(volatile uint32_t *)(pwm + PWM_TCFG0);
@@ -846,110 +877,107 @@ haptic_start(void)
 }
 
 /*
- * max77705_diag=1: the charger's registers 0xB2-0xC5, raw, in one line, and what they say (only reads; see the top of
- * this file). A register that does not answer reads "--".
+ * The charger's two currents, set when a charger is on the USB input (max77705_chg, on by default; max77705_chg=0 leaves the
+ * charger exactly as the boot loader left it, as before). With nothing setting them, the MAX77705 stayed at its own input
+ * limit: 1 to 2 W from a wall charger (seen 15 November 2026). Only these are written, read back, and written again
+ * should the chip lose them (its watchdog, a replug): the input's limit, CNFG_09 [6:0] (mA / 25 - 1), and the fast-charge
+ * current, CNFG_02 [5:0] (mA / 50), behind CHGPROT, CNFG_06 [3:2] = 3; and, when the watchdog is on (CNFG_00 bit 4),
+ * its clear, CNFG_06 [1:0] = 1, at every poll. The float voltage (CNFG_04) and the mode are never touched.
+ * Values: a wall charger or a charging host (BC_STATUS [1:0] 3 or 2) 2000 mA in, 2000 mA into the battery (10 W at 5 V,
+ * 0.5 C of the Note9's 4000 mAh; 9 V adaptive charging, for 15 W, is not negotiated here); a plain USB host (1), or no type
+ * yet: left as it is. The battery under 0 or over 45 C: 500 mA into it.
+ * Facts from Samsung's drivers/battery_v2/max77705_charger.c and include/linux/mfd/max77705-private.h of the S9's kernel
+ * (LineageOS android_kernel_samsung_exynos9810): read for the registers and formulas, not copied.
  */
-static uint32_t chg_diag;
-static uint32_t fg_ticks;               /* max77705_fg_s, in 5 s polls (0: off) */
+#define CHG_CNFG_00     0xB7
+#define CHG_CNFG_02     0xB9
+#define CHG_CNFG_06     0xBD
+#define CHG_CNFG_09     0xC0
+#define CHG_IN_MA       2000
+#define CHG_CC_MA       2000
+#define CHG_CC_TEMP_MA  500
 
-static void
-chg_diag_say(const char *when)
+static bool chg_enabled = true;
+static int chg_said;
+
+/* the charger's bits under mask, read back; under the bus's lock */
+static bool
+chg_bits(uint8_t reg, uint8_t mask, uint8_t value, uint8_t *was)
 {
-	uint8_t r[CHG_DIAG_LAST - CHG_DIAG_FIRST + 1];
-	bool got[sizeof(r)];
-	char line[3 * sizeof(r) + 1];
-	size_t at = 0;
-
-	for (unsigned i = 0; i < sizeof(r); i++) {
-		got[i] = read8(CHARGER, (uint8_t)(CHG_DIAG_FIRST + i), &r[i]) == 0;
-		at += (size_t)snprintf(line + at, sizeof(line) - at, got[i] ? " %02x" : " --", r[i]);
-	}
-	say("max77705: charger %s: 0xb2-0xc5:%s\n", when, line);
-#define CHG_R(reg)      (got[(reg) - CHG_DIAG_FIRST] ? (int)r[(reg) - CHG_DIAG_FIRST] : -1)
-	say("max77705: charger %s: CNFG_00 mode %#x WDTEN %d; CHGIN_DTLS %d; CHG_DTLS %#x BAT_DTLS %d; BYP_DTLS %#x; "
-	    "fast charge %d mA; input limit code %#x (CNFG_09)\n", when,
-	    CHG_R(0xB7) < 0 ? -1 : CHG_R(0xB7) & 0xf, CHG_R(0xB7) < 0 ? -1 : CHG_R(0xB7) >> 4 & 1,
-	    CHG_R(0xB3) < 0 ? -1 : CHG_R(0xB3) >> 5 & 3,
-	    CHG_R(0xB4) < 0 ? -1 : CHG_R(0xB4) & 0xf, CHG_R(0xB4) < 0 ? -1 : CHG_R(0xB4) >> 4 & 7,
-	    CHG_R(0xB5) < 0 ? -1 : CHG_R(0xB5) & 0xf,
-	    CHG_R(0xB9) < 0 ? -1 : (CHG_R(0xB9) & 0x3f) * 50, CHG_R(0xC0) < 0 ? -1 : CHG_R(0xC0) & 0x7f);
-#undef CHG_R
-}
-
-/*
- * max77705_wdt=1: the charger's watchdog kicked, only while it is on (see the top of this file). The one write this driver
- * makes to the charger: CNFG_06's two WDTCLR bits, the rest of it as read.
- */
-static uint32_t chg_wdt, wdt_kicks, wdt_skipped, wdt_failed;
-
-static uint32_t
-charger_write(uint8_t reg, uint8_t value)
-{
-	uint8_t b[2] = { reg, value };
-	uint32_t error;
+	uint8_t now = 0, back = 0, buf[2];
+	bool ok;
 
 	lck_mtx_lock(bus_lock);
-	error = hakios_hsi2c_message(&bus, CHARGER, false, b, 2, true);
+	ok = hakios_hsi2c_read_reg(&bus, CHARGER, reg, &now, 1) == 0;
+	if (ok && (now & mask) != (value & mask)) {
+		buf[0] = reg;
+		buf[1] = (uint8_t)((now & ~mask) | (value & mask));
+		ok = hakios_hsi2c_message(&bus, CHARGER, false, buf, 2, true) == 0 &&
+		    hakios_hsi2c_read_reg(&bus, CHARGER, reg, &back, 1) == 0 && (back & mask) == (value & mask);
+	}
 	lck_mtx_unlock(bus_lock);
-	return error;
+	if (was != NULL) {
+		*was = now;
+	}
+	return ok;
 }
 
 static void
-chg_wdt_kick(void)
+charger_tune(const struct hakios_battery_state *b)
 {
-	uint8_t cnfg00, cnfg06, kick;
-	uint32_t error;
+	uint8_t bc = 0, cnfg00 = 0, in_now = 0, cc_now = 0;
+	uint32_t in_ma, cc_ma;
 
-	if (read8(CHARGER, CHG_CNFG_00, &cnfg00) != 0 || read8(CHARGER, CHG_CNFG_06, &cnfg06) != 0) {
-		wdt_failed++;
+	if (!chg_enabled || !b->external) {
 		return;
 	}
-	if (!(cnfg00 & CHG_WDTEN)) {
-		if (wdt_skipped++ == 0) {
-			say("max77705: wdt: CNFG_00 %#x: the watchdog is off, nothing to kick (asked again every 30 s)\n", cnfg00);
+	if (read8(CHARGER, CHG_CNFG_00, &cnfg00) == 0 && (cnfg00 & 0x10)) {
+		(void)chg_bits(CHG_CNFG_06, 0x0C, 0x0C, NULL);
+		(void)chg_bits(CHG_CNFG_06, 0x03, 0x01, NULL);  /* the watchdog's clear (self-clearing) */
+	}
+	if (is_greatlte) {
+		uint8_t ok = 0;
+		if (read8(CHARGER, CHG_INT_OK, &ok) != 0 || !(ok & (1u << 6))) {
+			return;
 		}
-		return;
-	}
-	kick = (uint8_t)((cnfg06 & ~CHG_WDTCLR_MASK) | CHG_WDTCLR);
-	error = charger_write(CHG_CNFG_06, kick);
-	if (error != 0) {
-		wdt_failed++;
+		in_ma = 1500;
+		cc_ma = b->temperature_hundredths < 0 || b->temperature_hundredths > 4500 ? 500 : 2000;
 	} else {
-		wdt_kicks++;
+		if (read8(MUIC, MUIC_BC_STATUS, &bc) != 0 || ((bc & 3) != 2 && (bc & 3) != 3)) {
+			if (chg_said == 0) {
+				chg_said = 1;
+				say("max77705: charger: the input's type %u (BC_STATUS %#x): its currents left as they are\n", bc & 3, bc);
+			}
+			return;
+		}
+		in_ma = CHG_IN_MA;
+		cc_ma = b->temperature_hundredths < 0 || b->temperature_hundredths > 4500 ? CHG_CC_TEMP_MA : CHG_CC_MA;
 	}
-	if (wdt_kicks + wdt_failed == 1) {
-		say("max77705: wdt: CNFG_00 %#x (WDTEN on); CNFG_06 %#x written %#x: %s (%x)\n", cnfg00, cnfg06, kick,
-		    error ? "FAILED" : "kicked", error);
-	}
-}
+	uint8_t in_code = (uint8_t)(is_greatlte ? (in_ma / 25) : (in_ma / 25 - 1)), cc_code = (uint8_t)(cc_ma / 50);
 
-#include "hakios.max77705_guard.h"     /* max77705_chg=: the charger guard (after charger_write, chg_wdt_kick) */
-
-/* max77705_fg_s=S: the gauge's short line (only reads) */
-static void
-fg_short_say(void)
-{
-	uint16_t soc, cap, qh;
-	int16_t current, avg;
-	uint64_t ns;
-
-	if (read16(GAUGE, FG_REPSOC, &soc) || read16(GAUGE, FG_REPCAP, &cap) || read16(GAUGE, FG_CURRENT, (uint16_t *)&current) ||
-	    read16(GAUGE, FG_AVGCURRENT, (uint16_t *)&avg) || read16(GAUGE, FG_QH, &qh)) {
-		say("max77705: fg: a read failed (%x)\n", bus.last_error);
+	if (read8(CHARGER, CHG_CNFG_09, &in_now) != 0 || read8(CHARGER, CHG_CNFG_02, &cc_now) != 0) {
 		return;
 	}
-	/* 312.5 uA a count for the currents; QH raw (the gauge's own coulomb count, its scale not taken as known here) */
-	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-	say("max77705: fg: t %llu s, %u.%02u%%, %u mAh, current %d mA, avg %d mA, QH %u\n", ns / NSEC_PER_SEC,
-	    (unsigned)soc * 100 / 256 / 100, (unsigned)soc * 100 / 256 % 100, cap, (int)current * 3125 / 10000,
-	    (int)avg * 3125 / 10000, qh);
+	if ((in_now & 0x7F) == in_code && (cc_now & 0x3F) == cc_code) {
+		return;
+	}
+	bool ok = chg_bits(CHG_CNFG_06, 0x0C, 0x0C, NULL) && chg_bits(CHG_CNFG_09, 0x7F, in_code, NULL) &&
+	    chg_bits(CHG_CNFG_02, 0x3F, cc_code, NULL);
+
+	if (chg_said < 12) {
+		chg_said = chg_said < 2 ? 2 : chg_said + 1;
+		say("max77705: charger: type %u: input limit %u -> %u mA, fast charge %u -> %u mA (battery %d.%02d C, watchdog %s): %s\n",
+		    bc & 3, (in_now & 0x7F) <= 3 ? 100 : ((in_now & 0x7F) + 1) * 25, in_ma, (cc_now & 0x3F) <= 2 ? 100 : (cc_now & 0x3F) * 50,
+		    cc_ma, b->temperature_hundredths / 100, (b->temperature_hundredths < 0 ? -b->temperature_hundredths : b->temperature_hundredths) % 100,
+		    (cnfg00 & 0x10) ? "on, cleared every poll" : "off", ok ? "written" : "NOT TAKEN");
+	}
 }
 
 static void
 battery_thread(void *arg, __unused wait_result_t result)
 {
 	uint32_t steps = (uint32_t)(uintptr_t)arg, step = 0, failed = 0;
-	struct hakios_battery_state b = { 0 };
+	struct hakios_battery_state b;
 	thread_t thread;
 	uint8_t rev;
 
@@ -959,7 +987,7 @@ battery_thread(void *arg, __unused wait_result_t result)
 	}
 	say("max77705: step 2: the clocks of CMGP's USI03 on, USI03 to I2C; the ADC's clocks on, the ADC reset\n");
 	hakios_hsi2c_power(&bus);
-	{
+	if (!is_greatlte) {
 		/* the bus's pins: GPM14-0 (SCL) and GPM15-0 (SDA) of CMGP's pin controller (0x14220000; banks at +0x180/+0x1A0,
 		 * CON +0, DAT +4, PUD +8): function 2, no pull (the device tree's hsi2c40-bus) */
 		vm_offset_t g = ml_io_map(0x14220000, 0x1000);
@@ -975,8 +1003,8 @@ battery_thread(void *arg, __unused wait_result_t result)
 				    *(volatile uint32_t *)(g + b + 4));
 			}
 		}
+		adc_init();
 	}
-	adc_init();
 	if (++step >= steps) {
 		goto out;
 	}
@@ -987,19 +1015,25 @@ battery_thread(void *arg, __unused wait_result_t result)
 	}
 	say("max77705: step 4: the chip, the gauge, the charger\n");
 	/* (a first answer missed is not the end: step 5 goes on asking, and reports once one comes) */
-	if (read8(PMIC, 0x01, &rev) != 0) {
-		say("max77705: no answer at 0x%x (%x)\n", PMIC, bus.last_error);
-	} else {
-		say("max77705: version %u, revision %u\n", rev >> 3, rev & 7);
-	}
-	if (!battery_read(&b)) {
-		say("max77705: the gauge or the charger did not answer (%x)\n", bus.last_error);
-	} else {
-		say_state("now", &b);
-	}
-	(void)PE_parse_boot_argn("max77705_diag", &chg_diag, sizeof(chg_diag));
-	if (chg_diag) {
-		chg_diag_say("now");
+	{
+		extern void hakios_keep(const char *format, ...) __printflike(1, 2);
+		if (read8(PMIC, is_greatlte ? 0x00 : 0x01, &rev) != 0) {
+			say("max77705: no answer at 0x%x (%x)\n", PMIC, bus.last_error);
+			hakios_keep("max77865: pmic 0x%x err=%x", PMIC, bus.last_error);
+		} else {
+			say("max77705: version %u, revision %u\n", rev >> 3, rev & 7);
+			hakios_keep("max77865: id=%#x", rev);
+		}
+		if (!battery_read(&b)) {
+			say("max77705: the gauge or the charger did not answer (%x)\n", bus.last_error);
+			hakios_keep("max77865: read err=%x", bus.last_error);
+		} else {
+			say_state("now", &b);
+			hakios_keep("max77865: %d.%02d%% %dmV %dmA %s ext=%d",
+			    b.percent_hundredths / 100, b.percent_hundredths % 100,
+			    b.voltage_uv / 1000, b.current_ua / 1000,
+			    b.status == 1 ? "chg" : b.status == 4 ? "full" : "dis", b.external);
+		}
 	}
 	{
 		/*
@@ -1009,14 +1043,41 @@ battery_thread(void *arg, __unused wait_result_t result)
 		uint32_t usbsw = 0;
 
 		if (PE_parse_boot_argn("max77705_usbsw", &usbsw, sizeof(usbsw)) && usbsw != 0) {
-			uint8_t w1[3] = { 0x21, 0x06, 0x09 }, w2[2] = { 0x41, 0x00 };
-			uint32_t e1 = hakios_hsi2c_message(&bus, 0x25, false, w1, 3, true);
-			uint32_t e2 = e1 ? e1 : hakios_hsi2c_message(&bus, 0x25, false, w2, 2, true);
-
-			say("max77705: usb switch: CONTROL1 = 0x09 (D+/D- to the AP's USB): %s (%x)\n", e2 ? "FAILED" : "written", e2);
-			if (kernel_thread_start(usbsw_thread, NULL, &thread) == KERN_SUCCESS) {
-				thread_deallocate(thread);
-				usbsw_running = true;
+			uint8_t muic_id = 0;
+			(void)read8(MUIC, 0x00, &muic_id);
+			if (muic_id == 0x65) {
+				is_max77865 = true;
+				/* MAX77865 (Exynos 8895): CCDET=0x15 -> 0x00, CONTROL1=0x19 -> 0x09 (CTRL1_USB), STATUS1_BC=0x0D */
+				uint8_t c_before = 0, c_after = 0, before = 0, after = 0, st1_bc = 0;
+				(void)read8(MUIC, 0x15, &c_before);
+				(void)read8(MUIC, 0x19, &before);
+				uint8_t wc[2] = { 0x15, 0x00 }, w[2] = { 0x19, 0x09 };
+				lck_mtx_lock(bus_lock);
+				uint32_t ec = hakios_hsi2c_message(&bus, MUIC, false, wc, 2, true);
+				uint32_t e1 = hakios_hsi2c_message(&bus, MUIC, false, w, 2, true);
+				lck_mtx_unlock(bus_lock);
+				(void)read8(MUIC, 0x15, &c_after);
+				(void)read8(MUIC, 0x19, &after);
+				(void)read8(MUIC, 0x0D, &st1_bc);
+				char umsg[160];
+				snprintf(umsg, sizeof(umsg),
+				    "max77865: CCDET 0x15: %02x->%02x (e=%x), CTRL1 0x19: %02x->%02x (e=%x), ST1_BC %02x\n",
+				    c_before, c_after, ec, before, after, e1, st1_bc);
+				hakios_usb_diag_append(umsg);
+				say("%s", umsg);
+				if (kernel_thread_start(usbsw_thread, NULL, &thread) == KERN_SUCCESS) {
+					thread_deallocate(thread);
+					usbsw_running = true;
+				}
+			} else {
+				uint8_t w1[3] = { 0x21, 0x06, 0x09 }, w2[2] = { 0x41, 0x00 };
+				uint32_t e1 = hakios_hsi2c_message(&bus, 0x25, false, w1, 3, true);
+				uint32_t e2 = e1 ? e1 : hakios_hsi2c_message(&bus, 0x25, false, w2, 2, true);
+				say("max77705: usb switch: CONTROL1 = 0x09 (D+/D- to the AP's USB): %s (%x)\n", e2 ? "FAILED" : "written", e2);
+				if (kernel_thread_start(usbsw_thread, NULL, &thread) == KERN_SUCCESS) {
+					thread_deallocate(thread);
+					usbsw_running = true;
+				}
 			}
 		}
 	}
@@ -1031,46 +1092,18 @@ battery_thread(void *arg, __unused wait_result_t result)
 		}
 	}
 	say("max77705: step 5: reporting every %u s\n", POLL_MS / 1000);
-	{
-		uint32_t fg_s = 0;
-
-		(void)PE_parse_boot_argn("max77705_fg_s", &fg_s, sizeof(fg_s));
-		fg_ticks = fg_s >= 5 && fg_s <= 600 ? (fg_s + POLL_MS / 2000) / (POLL_MS / 1000) : 0;
-		(void)PE_parse_boot_argn("max77705_wdt", &chg_wdt, sizeof(chg_wdt));
-		if (chg_wdt) {
-			say("max77705: wdt: the charger's watchdog kicked every %u s while it is on (max77705_wdt=1)\n",
-			    WDT_KICK_POLLS * (POLL_MS / 1000));
-		}
-		if (fg_ticks != 0) {
-			say("max77705: fg: a short gauge line every %u s (max77705_fg_s)\n", fg_ticks * (POLL_MS / 1000));
-		}
-		chg_guard_start();
-	}
 	for (unsigned tick = 0;; tick++) {
-		if (chg_wdt && tick % WDT_KICK_POLLS == 0) {
-			chg_wdt_kick();
-		}
 		if (battery_read(&b)) {
 			failed = 0;
 			hakios_battery_report(&b);
+			charger_tune(&b);
 			if (tick % 60 == 0) {
 				say_state("every 5 minutes", &b);
-				if (chg_diag) {
-					chg_diag_say("every 5 minutes");
-				}
-				if (chg_wdt) {
-					say("max77705: wdt: %u kicks, %u with the watchdog off, %u failed\n", wdt_kicks, wdt_skipped, wdt_failed);
-				}
-				chg_guard_say();
-			}
-			if (fg_ticks != 0 && tick % fg_ticks == 0) {
-				fg_short_say();
 			}
 		} else if (++failed == 10) {
 			say("max77705: 10 reads in a row have failed (%x); still trying\n", bus.last_error);
 		}
-		chg_guard(&b, failed == 0);     /* max77705_chg=: nothing without it; nothing written after a failed read */
-		delay_for_interval(POLL_MS, NSEC_PER_MSEC);
+		delay_for_interval(hakios_panel_asleep() ? (POLL_MS * 3u) : POLL_MS, NSEC_PER_MSEC);
 	}
 out:
 	if (steps < 5) {
@@ -1089,6 +1122,12 @@ hakios_max77705_init(void)
 		return;
 	}
 	PE_parse_boot_argn("max77705_steps", &steps, sizeof(steps));
+	{
+		uint32_t chg = 1;
+
+		PE_parse_boot_argn("max77705_chg", &chg, sizeof(chg));
+		chg_enabled = chg != 0;
+	}
 	PE_parse_boot_argn("max77705_ipclk", &bus.ipclk_mhz, sizeof(bus.ipclk_mhz));
 	if (steps == 0 || bus.ipclk_mhz < 26 || bus.ipclk_mhz > 400) {
 		return;
@@ -1104,8 +1143,27 @@ hakios_max77705_init(void)
 			for (unsigned i = 1; i < sizeof(battery_boards) / sizeof(battery_boards[0]); i++) {
 				if (strncmp(prop, battery_boards[i].platform, size) == 0) {
 					board = &battery_boards[i];
-					say("max77705: the %s's battery: %u mAh, its own thermistor table (written, not yet seen on "
-					    "this phone)\n", board->platform, board->design_mah);
+					if (strcmp(board->platform, "greatlte") == 0 || strcmp(board->platform, "dreamlte") == 0) {
+						is_greatlte = true;
+						bus.name = "max77865";
+						bus.regs_pa = 0x10970000;
+						bus.usi_mode_pa = 0x1082102C;
+						bus.usi_mode = 0xA;
+						bus.cmu_pa = 0x10800000;
+						bus.cmu_size = 0x4000;
+						bus.gates[0] = 0x20CC;
+						bus.gates[1] = 0x20D0;
+						bus.ngates = 2;
+						bus.qch = 0;
+						bus.div = 0;
+						bus.mux = 0x02C0;
+						bus.pins_pa = 0x109800C0;
+						bus.pins_mask = 0xff000000u;
+						bus.pins_want = 0x22000000u;
+						bus.ipclk_mhz = 26;
+						bus.bus_hz = 400000;
+					}
+					say("max77705: the %s's battery: %u mAh\n", board->platform, board->design_mah);
 				}
 			}
 		}

@@ -357,7 +357,7 @@ class HakiosMaliUserClient : public IOUserClient
 
 	struct mali_buffer *    fBuffers;               /* handle n is fBuffers[n - 1] */
 	uint32_t                fNextBuffer;
-	uint32_t                fSubmits, fFailed, fRequests;
+	uint32_t                fSubmits, fFailed;
 	uint32_t                fOwner;                 /* its number among the clients, for the queue (hakios.mali.c) */
 	task_t                  fTask;
 
@@ -988,9 +988,6 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 		return ret;
 	}
 	IOLockLock(gMaliLock);
-	if (fRequests++ < 32) {                 /* the first ones a client makes, for following it from the log */
-		IOLog("HakiosMali: request %#x, %zu bytes\n", selector, size);
-	}
 	switch (selector) {
 	case kPanfrostGetParam:
 		if (r.param.param == kMaliParamWrittenHandles) {

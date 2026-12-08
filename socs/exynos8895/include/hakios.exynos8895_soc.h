@@ -21,6 +21,9 @@
 #define EXYNOS_MCT_PA                         0x10040000UL   /* L */
 #define EXYNOS_WDT_CL0_PA                     0x10060000UL   /* B */
 
+/* Thermal */
+#define EXYNOS_TMU_8895_PA                    0x10080000UL   /* B / Note8: 6-sensor TMU */
+
 /* The power processor */
 #define EXYNOS_APM_MBOX_PA                    0x16440000UL   /* B */
 #define EXYNOS_APM_SRAM_PA                    0x16500000UL   /* B */
@@ -28,6 +31,7 @@
 #define EXYNOS_ACPM_SRAM_FIRST                0              /* guess: nothing known to fault */
 #define EXYNOS_ACPM_INITDATA                  0x2850         /* B */
 #define EXYNOS_ACPM_FVMAP_OFFSET              0              /* B: no fvmap_offset in DT */
+#define EXYNOS_ACPM_NO_BUILD_INFO             1              /* B: no build_info at +0x6C in 8895 framework.h */
 #define EXYNOS_DVFS_CPUCL0_IS_BIG             1              /* B: cpucl0=M2 (2), cpucl1=A53 (3) */
 
 /* UFS */
@@ -50,6 +54,11 @@
 
 /* GPU */
 #define EXYNOS_MALI_PA                        0x13900000UL   /* B */
+#define EXYNOS_CMU_G3D_PA                     0x14AA0000UL   /* Note8: CMU_G3D */
+#define EXYNOS_MALI_DTZPC_G3D                 0u             /* Note8: no DTZPC SMC */
+#define EXYNOS_PMU_G3D_CONF                   0x40E0         /* B / Note8: pd-g3d@164840e0 */
+#define EXYNOS_PMU_G3D_STAT                   0x40E4         /* B / Note8: pd-g3d status */
+#define EXYNOS_MALI_G71                       0x60A0u        /* Note8: Mali-G71 MP20 (0x60a00001) */
 
 /* Video */
 #define EXYNOS_MFC_PA                         0x13CE0000UL   /* B */

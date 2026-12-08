@@ -175,3 +175,4 @@ tools/ios27/fullroot/warm-m2v/
 .env.*
 cli.mjs
 TRACKER_QUEUE.md
+drivers/soc/exynos/hakios.exynos8895_acpm_dvfs_fw.h

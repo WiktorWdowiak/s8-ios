@@ -1,4 +1,3 @@
-#define HAKIOS_SOC_FIXED
 /*
  * The Galaxy S9's temperatures: the Exynos 9810's TMU, read by the kernel itself, published, and a stop for a phone that
  * gets too hot. Nothing without boot-arg tmu=N, and then only its first N steps, each said in the log before it is taken.
@@ -78,34 +77,54 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
-#include <sys/hakios.exynos_soc.h>
+
 #include "hakios.exynos_tmu.h"
 #include "hakios.thermal_provider.h"
-#include <sys/hakios.log.h>
-#include <sys/hakios.xnu.h>
 
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern void loader_log_line(const char *line);
+extern void loader_return(void);
 extern void hakios_var_save_on_return(void);
 extern void hakios_adreno_stop(void);
 extern void hakios_wifi_stop(void);
 extern void hakios_adsp_stop(void);
 extern int hakios_battery_temperature(void);  /* drivers/power/hakios.battery.c; a stand-in says -273 */
 extern bool hakios_exynos_power_off(const char *who, int (*say)(const char *, ...));  /* hakios.exynos_poweroff.c */
+extern void delay(int usec);
 
 SYSCTL_DECL(_kern_hakios);
 
-#define CMU_PERIS_PA            ((uint32_t)EXYNOS_CMU_PERIS_PA)     /* cmucal-sfr.c:36 */
-#define CMU_PERIS_TMU_GATE      EXYNOS_TMU_CMU_PERIS_TMU_GATE         /* :1656 CLK_CON_GAT_GOUT_BLK_PERIS_UID_BUSIF_TMU_IPCLKPORT_PCLK */
-#define CMU_PERIS_TMU_QCH       EXYNOS_TMU_CMU_PERIS_TMU_QCH         /* :1675 QCH_CON_BUSIF_TMU_QCH */
+static int say(const char *format, ...) __printflike(1, 2);
+
+static int
+say(const char *format, ...)
+{
+	char line[600];
+	va_list list;
+
+	va_start(list, format);
+	vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	loader_log_line(line);
+	return printf("%s", line);
+}
+
+#define CMU_PERIS_PA            0x10020000u     /* cmucal-sfr.c:36 */
+#define CMU_PERIS_TMU_GATE      0x2014u         /* :1656 CLK_CON_GAT_GOUT_BLK_PERIS_UID_BUSIF_TMU_IPCLKPORT_PCLK */
+#define CMU_PERIS_TMU_QCH       0x3004u         /* :1675 QCH_CON_BUSIF_TMU_QCH */
 #define GATE_MANUAL             (1u << 20)      /* :7017 */
 #define GATE_CG_VAL             (1u << 21)      /* :7016 */
 #define NOT_READ_MC             (-273000)
 #define STRIKES                 3
 
 static vm_offset_t block_va[2], cmu_va;
-static const uint32_t block_pa[2] = { TMU_TOP_PA, TMU_SUB_PA };
+static uint32_t block_pa[2] = { TMU_TOP_PA, TMU_SUB_PA };
 static const char *const block_name[2] = { "TMU_TOP", "TMU_SUB" };
+static uint16_t zone_sensors[TMU_NZONES] = { 0x5e, 0x20, 0x02, 0x04 };
+static bool is_8895;
 static struct tmu_cal cal[2][8];
 static uint32_t steps, poll_ms = 1000, log_seconds = 60, stop_celsius = 110, batt_stop_celsius = 60, power_off;
 static uint64_t last_log, reads;
@@ -118,7 +137,7 @@ static int temp_zone_mc[TMU_NZONES] = { NOT_READ_MC, NOT_READ_MC, NOT_READ_MC, N
 static int temp_max_mc = NOT_READ_MC, temp_reads, temp_battery_c = -273;
 static char temp_hottest[16] = "", temp_sensors[400] = "";
 
-SYSCTL_NODE(_kern_hakios, OID_AUTO, temp, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "the Exynos 9810's TMU (drivers/power/exynos/hakios.exynos_tmu.c, tmu=2)");
+SYSCTL_NODE(_kern_hakios, OID_AUTO, temp, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "the Exynos 9810's TMU (drivers/power/hakios.exynos_tmu.c, tmu=2)");
 SYSCTL_INT(_kern_hakios_temp, OID_AUTO, big_mc, CTLFLAG_RD | CTLFLAG_LOCKED, &temp_zone_mc[0], 0, "the big cores' hottest sensor, millidegrees");
 SYSCTL_INT(_kern_hakios_temp, OID_AUTO, little_mc, CTLFLAG_RD | CTLFLAG_LOCKED, &temp_zone_mc[1], 0, "the little cores' sensor, millidegrees");
 SYSCTL_INT(_kern_hakios_temp, OID_AUTO, g3d_mc, CTLFLAG_RD | CTLFLAG_LOCKED, &temp_zone_mc[2], 0, "the GPU's sensor, millidegrees");
@@ -132,12 +151,11 @@ SYSCTL_INT(_kern_hakios_temp, OID_AUTO, battery_c, CTLFLAG_RD | CTLFLAG_LOCKED, 
     "the battery's temperature as the battery driver says it (-273: not known)");
 
 /*
- * Every zone's last reading for other drivers (the CPU governor, drivers/power/exynos/hakios.exynos_cpufreq.c), whatever the step:
+ * Every zone's last reading for other drivers (the CPU governor, drivers/power/hakios.exynos_cpufreq.c), whatever the step:
  * the zones in tmu_zones' order (0 BIG, 1 LITTLE, 2 G3D, 3 ISP), millidegrees, NOT_READ_MC before the first reading.
  * Asked directly: the governor read kern.hakios.temp.* through kernel_sysctlbyname at first, and got nothing on the phone.
  */
 static volatile int32_t last_zone_mc[TMU_NZONES] = { NOT_READ_MC, NOT_READ_MC, NOT_READ_MC, NOT_READ_MC };
-static volatile uint64_t last_zone_at;
 
 int32_t hakios_exynos_tmu_zone_mc(unsigned zone);
 
@@ -145,18 +163,6 @@ int32_t
 hakios_exynos_tmu_zone_mc(unsigned zone)
 {
 	return zone < TMU_NZONES ? last_zone_mc[zone] : NOT_READ_MC;
-}
-
-/* for the CPU governor's fall-back: how long ago the zones were last read, ms */
-uint64_t hakios_exynos_tmu_age_ms(void);
-
-uint64_t
-hakios_exynos_tmu_age_ms(void)
-{
-	uint64_t ns;
-
-	absolutetime_to_nanoseconds(mach_absolute_time() - last_zone_at, &ns);
-	return ns / NSEC_PER_MSEC;
 }
 
 /* the POCO's names, kern.hakios.thermal_* and hakios_thermal_max_mc() (hakios.thermal_provider.c), read these at step 2 */
@@ -219,7 +225,7 @@ describe(void)
 			uint16_t used = 0;
 
 			for (unsigned z = 0; z < TMU_NZONES; z++) {
-				if (tmu_zones[z].block == b && (tmu_zones[z].sensors & (1u << s))) {
+				if (tmu_zones[z].block == b && (zone_sensors[z] & (1u << s))) {
 					used = 1;
 				}
 			}
@@ -253,33 +259,6 @@ power_off_or_return(void)
 	loader_return();
 }
 
-int32_t hakios_exynos_tmu_zone_now_mc(unsigned zone);
-
-/*
- * A zone's hottest sensor, read now, for the CPU governor above its all-core rates: two M3s at 2314000 kHz go from 46 C to 92 C
- * in the few seconds that a reading a second sees five of (phone 2, 5 November). Registers only; nothing changes.
- */
-int32_t
-hakios_exynos_tmu_zone_now_mc(unsigned zone)
-{
-	int32_t hottest = NOT_READ_MC;
-
-	if (zone >= TMU_NZONES || reads == 0) {
-		return NOT_READ_MC;
-	}
-	for (unsigned s = 0; s < 8; s++) {
-		if (tmu_zones[zone].sensors & (1u << s)) {
-			uint32_t code = code_of(tmu_zones[zone].block, s);
-			int32_t mc = tmu_code_to_mc(&cal[tmu_zones[zone].block][s], code);
-
-			if (tmu_reading_ok(code, mc) && mc > hottest) {
-				hottest = mc;
-			}
-		}
-	}
-	return hottest;
-}
-
 static void
 look(void)
 {
@@ -293,7 +272,7 @@ look(void)
 
 		zone_mc[z] = INT32_MIN;
 		for (unsigned s = 0; s < 8; s++) {
-			if (!(zone->sensors & (1u << s))) {
+			if (!(zone_sensors[z] & (1u << s))) {
 				continue;
 			}
 			uint32_t code = code_of(zone->block, s);
@@ -327,7 +306,6 @@ look(void)
 	reads++;
 	for (unsigned z = 0; z < TMU_NZONES; z++) {
 		last_zone_mc[z] = zone_mc[z] == INT32_MIN ? NOT_READ_MC : zone_mc[z];
-		last_zone_at = mach_absolute_time();
 	}
 	if (steps >= 2) {
 		for (unsigned z = 0; z < TMU_NZONES; z++) {
@@ -392,13 +370,17 @@ look(void)
 	}
 }
 
+extern bool hakios_panel_asleep(void);
+
 static void
 tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
 	uint64_t deadline;
+	uint32_t next_ms;
 
 	look();
-	clock_interval_to_deadline(poll_ms, NSEC_PER_MSEC, &deadline);
+	next_ms = (hakios_panel_asleep() && temp_max_mc < 65000) ? 5000 : poll_ms;
+	clock_interval_to_deadline(next_ms, NSEC_PER_MSEC, &deadline);
 	thread_call_enter_delayed(call, deadline);
 }
 
@@ -446,6 +428,30 @@ exynos_tmu_init(void)
 	if (!PE_parse_boot_argn("tmu", &steps, sizeof(steps)) || steps == 0) {
 		return;
 	}
+	{
+		char plat[32] = "";
+		uint32_t tmu_soc = 0;
+		DTEntry arm_io;
+		void const *prop = NULL;
+		unsigned int prop_size = 0;
+		bool arm_io_8895 = (SecureDTLookupEntry(0, "/arm-io", &arm_io) == kSuccess &&
+		    SecureDTGetProperty(arm_io, "compatible", &prop, &prop_size) == kSuccess &&
+		    prop_size >= sizeof("samsung,exynos8895-io") &&
+		    strncmp((const char *)prop, "samsung,exynos8895-io", sizeof("samsung,exynos8895-io") - 1) == 0);
+
+		if (arm_io_8895 ||
+		    (PE_parse_boot_arg_str("loader_platform", plat, sizeof(plat)) &&
+		    (strcmp(plat, "greatlte") == 0 || strcmp(plat, "dreamlte") == 0)) ||
+		    (PE_parse_boot_argn("tmu_8895", &tmu_soc, sizeof(tmu_soc)) && tmu_soc != 0)) {
+			is_8895 = true;
+			block_pa[0] = 0x10080000u;
+			block_pa[1] = 0x10084000u;
+			zone_sensors[0] = 0x3du;        /* MNGS: sensors 0, 2, 3, 4, 5 */
+			zone_sensors[1] = 0x02u;        /* APOLLO: sensor 1 */
+			zone_sensors[2] = 0x01u;        /* GPU: sensor 0 */
+			zone_sensors[3] = 0x06u;        /* ISP: sensors 1, 2 */
+		}
+	}
 	steps = steps > 3 ? 3 : steps;
 	if (PE_parse_boot_argn("tmu_poll", &value, sizeof(value)) && value >= 200 && value <= 60000) {
 		poll_ms = value;
@@ -470,27 +476,31 @@ exynos_tmu_init(void)
 		    power_off ? "then the phone is powered off (PS_HOLD) when no charger is attached" : "then the loader restarts the phone");
 	}
 
-	say("tmu: 1: reading CMU_PERIS's TMU gate (%#x +%#x) and Q-channel (+%#x)\n", CMU_PERIS_PA, CMU_PERIS_TMU_GATE, CMU_PERIS_TMU_QCH);
-	cmu_va = ml_io_map(CMU_PERIS_PA, 0x4000);
-	if (cmu_va == 0) {
-		say("tmu: could not map CMU_PERIS; off\n");
-		return;
-	}
-	uint32_t gate = rd(cmu_va, CMU_PERIS_TMU_GATE);
-	bool closed = (gate & GATE_MANUAL) && !(gate & GATE_CG_VAL);
+	if (!is_8895) {
+		say("tmu: 1: reading CMU_PERIS's TMU gate (%#x +%#x) and Q-channel (+%#x)\n", CMU_PERIS_PA, CMU_PERIS_TMU_GATE, CMU_PERIS_TMU_QCH);
+		cmu_va = ml_io_map(CMU_PERIS_PA, 0x4000);
+		if (cmu_va == 0) {
+			say("tmu: could not map CMU_PERIS; off\n");
+			return;
+		}
+		uint32_t gate = rd(cmu_va, CMU_PERIS_TMU_GATE);
+		bool closed = (gate & GATE_MANUAL) && !(gate & GATE_CG_VAL);
 
-	say("tmu: 1: gate %08x (MANUAL %u, CG_VAL %u)%s, Q-channel %08x (ENABLE %u, CLOCK_REQ %u)\n", gate, gate & GATE_MANUAL ? 1 : 0,
-	    gate & GATE_CG_VAL ? 1 : 0, closed ? ": CLOSED" : ": open", rd(cmu_va, CMU_PERIS_TMU_QCH), rd(cmu_va, CMU_PERIS_TMU_QCH) & 1,
-	    (rd(cmu_va, CMU_PERIS_TMU_QCH) >> 1) & 1);
-	if (closed && ungate) {
-		say("tmu: 1: tmu_ungate=1: CG_VAL set\n");
-		wr(cmu_va, CMU_PERIS_TMU_GATE, gate | GATE_CG_VAL);
-		closed = !(rd(cmu_va, CMU_PERIS_TMU_GATE) & GATE_CG_VAL);
-		say("tmu: 1: gate now %08x\n", rd(cmu_va, CMU_PERIS_TMU_GATE));
-	}
-	if (closed) {
-		say("tmu: the TMU's clock is shut: its registers are not touched (tmu_ungate=1 opens it); off\n");
-		return;
+		say("tmu: 1: gate %08x (MANUAL %u, CG_VAL %u)%s, Q-channel %08x (ENABLE %u, CLOCK_REQ %u)\n", gate, gate & GATE_MANUAL ? 1 : 0,
+		    gate & GATE_CG_VAL ? 1 : 0, closed ? ": CLOSED" : ": open", rd(cmu_va, CMU_PERIS_TMU_QCH), rd(cmu_va, CMU_PERIS_TMU_QCH) & 1,
+		    (rd(cmu_va, CMU_PERIS_TMU_QCH) >> 1) & 1);
+		if (closed && ungate) {
+			say("tmu: 1: tmu_ungate=1: CG_VAL set\n");
+			wr(cmu_va, CMU_PERIS_TMU_GATE, gate | GATE_CG_VAL);
+			closed = !(rd(cmu_va, CMU_PERIS_TMU_GATE) & GATE_CG_VAL);
+			say("tmu: 1: gate now %08x\n", rd(cmu_va, CMU_PERIS_TMU_GATE));
+		}
+		if (closed) {
+			say("tmu: the TMU's clock is shut: its registers are not touched (tmu_ungate=1 opens it); off\n");
+			return;
+		}
+	} else {
+		say("tmu: 1: Exynos 8895 (TMU_TOP %#x, TMU_SUB %#x)\n", block_pa[0], block_pa[1]);
 	}
 	for (unsigned b = 0; b < 2; b++) {
 		block_va[b] = ml_io_map(block_pa[b], TMU_SIZE);

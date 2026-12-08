@@ -1,51 +1,39 @@
 /*
- * Scan-out on the Exynos 9810 DPU (Galaxy S9): frames are shown from buffers of their own, not from the buffer the DECON
- * is reading.
+ * The Galaxy S9's display controller (Exynos 9810 DPU) as the display driver's scan-out: MiniIOMobileFramebuffer.cpp
+ * draws a frame into a buffer of its own and this file has the DECON show that buffer from its next refresh on, instead
+ * of the frame being drawn into the very buffer the DECON is reading (which tears). Only with boot-arg fb_flip=1 or
+ * fb_dpp=1 (read by MiniIOMobileFramebuffer.cpp, which calls in here); with neither, or fps_log=1 alone, the DECON is
+ * only read.
  *
- * MiniIOMobileFramebuffer.cpp draws each frame into a buffer and calls in here to have the DECON show that buffer from
- * its next refresh on. Otherwise the frame is drawn into the buffer the DECON is reading, which tears. This runs only
- * with boot-arg fb_flip=1 or fb_dpp=1 (read by MiniIOMobileFramebuffer.cpp); with neither, or with fps_log=1 alone, the
- * DECON is only read.
+ * What the boot loader leaves (Samsung's S-Boot sets the display up; Silicium's UEFI and this kernel only write into
+ * the buffer): DECON0 (0x16030000) in MIPI command mode, its frames started by the panel's TE (HW trigger), one window
+ * on one DMA channel whose IDMA reads the 1440 x 2960 buffer at 0xCC000000 (the boot framebuffer), through the DPP and
+ * DSC to DSIM0 and the S6E3HA8. The DECON reads that buffer once every refresh, while the processor writes the next
+ * frame into it: what reaches the panel is part one frame, part the next.
  *
- * Boot state (Samsung's S-Boot sets up the display; Silicium's UEFI and this kernel only write into the buffer): DECON0
- * (0x16030000) in MIPI command mode, frames started by the panel's TE (HW trigger), one window on one DMA channel. That
- * channel's IDMA reads the 1440 x 2960 buffer at 0xCC000000 (the boot framebuffer), through the DPP and DSC to DSIM0 and
- * the S6E3HA8. The DECON reads that buffer once every refresh while the processor writes the next frame into it, so what
- * reaches the panel is part one frame, part the next.
+ * Two ways out, both off by default:
  *
- * Two modes, both off by default:
+ *   fb_flip=1   the same channel, the same scaling on the processor, but into one of three buffers of the panel's size
+ *               (the boot framebuffer and two more): when a frame is drawn, its buffer's address is written to the
+ *               channel's IDMA_IN_BASE_ADDR and a shadow update asked for (SHADOW_REG_UPDATE_REQ, as Samsung's driver
+ *               does after every frame: all windows and the global bit). The DECON takes the new address at the start
+ *               of its next frame (the next TE) and clears the request; only then is the next frame flipped, and the
+ *               buffer that was shown before is drawn into again only after that. No buffer is ever written while the
+ *               DECON reads it, and frames go to the panel at most once a refresh.
+ *   fb_dpp=1    the scaling in hardware: the window is moved to the channel VGF0 (IDMA_VGF0, channel 1 in
+ *               DATA_PATH_CONTROL_1), one of the two of the six whose DPP has a scaler (DPP_SCALED_IMG_SIZE, VGF0 and
+ *               VGF1 only; VGF1 is the one with HDR). It reads the iPhone's 1125 x 2436 picture from three buffers of
+ *               that size and scales it to the panel's 1440 x 2960 (8 taps across, 4 down, polyphase, 16 phases); the
+ *               processor's part is a copy, not a scaling, and the flips are as above. Before the window is moved, VGF0
+ *               is set up from scratch and its registers forced in (SFR_UPDATE_FORCE, it is idle); after, three refreshes
+ *               are waited for and the configuration errors of its IDMA and DPP read: any error, or the DECON not taking
+ *               the change, and the window goes back to the boot loader's channel and the boot buffer.
  *
- *   fb_flip=1   The same channel and scaling on the processor, but into one of three buffers of the panel's size (the
- *               boot framebuffer and two more). When a frame is drawn, its buffer's address is written to the channel's
- *               IDMA_IN_BASE_ADDR and a shadow update is requested (SHADOW_REG_UPDATE_REQ, as Samsung's driver does after
- *               every frame: all windows and the global bit). The DECON takes the new address at the start of its next
- *               frame (the next TE) and clears the request. Only then is the next frame flipped, and a buffer that was
- *               shown before is drawn into again only after that. No buffer is written while the DECON reads it, and
- *               frames go to the panel at most once per refresh.
- *   fb_dpp=1    Scaling in hardware. The window moves to channel VGF0 (IDMA_VGF0, channel 1 in DATA_PATH_CONTROL_1), one
- *               of the two of the six DPPs that has a scaler (SCALED_IMG_SIZE; VGF0 and VGF1 only, and VGF1 is the one
- *               with HDR). It reads the iPhone's 1125 x 2436 picture from three buffers of that size and scales it to the
- *               panel's 1440 x 2960 (8 taps across, 4 down, polyphase, 16 phases). The processor's part is a copy, not a
- *               scaling, and the flips are as above. Before the window moves, VGF0 is set up from scratch and its registers
- *               forced in (SFR_UPDATE_FORCE; it is idle). After, three refreshes are waited for and the configuration errors
- *               of its IDMA and DPP are read. On any error, or if the DECON does not take the change, the window goes back to
- *               the boot loader's channel and the boot buffer.
+ * The scaler's coefficients are not Samsung's: they are Catmull-Rom (a cubic through the four nearest pixels, sharp and
+ * without ringing to speak of), worked out here at start for each of the nine phases the registers take (the other
+ * seven are the mirror of these: the hardware mirrors them), in units of 1/512, each row summing to 512.
  *
- *   fb_psr=<ms> The panel has its own memory in command mode. On a screen unchanged for this long (50 to 5000; 0, the
- *               default, is off), the TE trigger is masked (HW_TRIG_MASKED): no refresh, no read of DRAM over DSI. A new
- *               frame unmasks it. Samsung's decon_reg_set_trigger() masks it after every frame.
- *
- *   fb_planes   (with fb_dpp and fb_zc; MiniIOMobileFramebuffer.cpp's boot-arg, on by default) Two layers on two windows:
- *               the window server's surface on the boot loader's window through VGF0, blended by its alpha, over a
- *               layer CoreAnimation detached on window 4 through VGF1 (hakios_scanout_planes(), below), instead of the
- *               processor blending them. On the S9+ (star2lte) only: on any other phone hakios_scanout_planes()
- *               refuses, and the layers are blended on the processor as before.
- *
- * The scaler's coefficients are not Samsung's. They are Catmull-Rom (a cubic through the four nearest pixels), computed
- * at start for each of the nine phases the registers take. The other seven of the hardware's sixteen phases are mirrors
- * of these. Units are 1/512, and each row sums to 512.
- *
- * Registers and fields (from Samsung's dpu_9810; see Sources):
+ * Registers and fields (all from Samsung's dpu_9810, read for these facts):
  *   DECON0 0x16030000: GLOBAL_CONTROL 0x000 (bit 8 command mode, bit 4 running), SHADOW_REG_UPDATE_REQ 0x060 (bit 31
  *     global, bits 0-5 the windows; cleared by the hardware when taken), HW_SW_TRIG_CONTROL 0x070 (bit 0 HW trigger,
  *     bit 4 HW trigger masked, bit 8 SW trigger), DATA_PATH_CONTROL_0 0x214 (bit 4w window w on),
@@ -72,24 +60,23 @@
  * initial-phase formulas, dpp_reg_set_format), dpp_drv.c (the ratio, dpp_check_scale_ratio), dpp.h, helper.c
  * (dpu_dma_type_to_channel); and the device tree of the same tree (exynos9810-starlte_eur_open_26.dts: decon_f@16030000,
  * dpp@16021000-16026000 with their IDMA at 16071000-16076000). GPL: read for these facts, nothing copied.
+ *
+ * Seen on the phone (run 33, 2 November): the probe as expected (window 5 on G0, reading 0xCC000000); the buffers were
+ * then never had, the presenter asking IOKit for memory below 4 GB where this kernel has none (its RAM is the bank from
+ * 0x880000000): hence hakios_scanout_memory. Every step says what it decided, in the loader's log.
  */
 #include <stdarg.h>
 #include <kern/clock.h>
-#include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #include <sys/systm.h>
 #include <sys/hakios.exynos9810_mem.h>
-#include <sys/hakios.exynos_soc.h>
-#include <sys/hakios.log.h>
-#include <sys/hakios.xnu.h>
 
-/* The phone this kernel is configured for (sys/hakios.exynos_soc.h has the generated configuration's); the ios-27 tree's
- * one machine with this display is the Galaxy S9 */
-#ifndef HAKIOS_DEVICE
-#define HAKIOS_DEVICE           "starlte"
-#endif
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern void loader_log_line(const char *line);
+extern void hakios_keep(const char *format, ...) __printflike(1, 2);
 extern void IOSleep(unsigned milliseconds);
 
 /* the display driver's side (MiniIOMobileFramebuffer.cpp); stand-ins in drivers/core/hakios.stubs.c */
@@ -105,12 +92,34 @@ int hakios_scanout_carve(uint64_t bytes, uint64_t *phys);
 void hakios_scanout_uncarve(uint64_t phys);
 int hakios_scanout_carved(uint64_t phys);
 int hakios_scanout_show(uint64_t phys, uint32_t rowbytes);
-int hakios_scanout_planes(uint64_t upper, uint32_t upper_rowbytes, uint64_t lower, uint32_t lower_rowbytes, uint32_t x,
-    uint32_t y, uint32_t w, uint32_t h);
+int hakios_scanout_planes(uint64_t upper, uint32_t upper_rowbytes, uint64_t lower, uint32_t lower_rowbytes,
+    uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+int hakios_scanout_planes(__unused uint64_t upper, __unused uint32_t upper_rowbytes, __unused uint64_t lower,
+    __unused uint32_t lower_rowbytes, __unused uint32_t x, __unused uint32_t y, __unused uint32_t w,
+    __unused uint32_t h) { return -1; }
 
-#define DECON_PA                EXYNOS_DECON_PA
-#define DPP_PA                  EXYNOS_DPP_PA
-#define DMA_PA                  EXYNOS_DPU_DMA_PA
+static int say(const char *format, ...) __printflike(1, 2);
+
+static int
+say(const char *format, ...)
+{
+	char line[320];
+	va_list list;
+
+	va_start(list, format);
+	vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	loader_log_line(line);
+	return printf("%s", line);
+}
+
+static bool is_8895;
+static unsigned long decon_pa = 0x16030000UL;
+static unsigned long dpp_pa = 0x16020000UL;
+static unsigned long dma_pa = 0x16070000UL;
+#define DECON_PA                decon_pa
+#define DPP_PA                  dpp_pa
+#define DMA_PA                  dma_pa
 #define BLOCK_SIZE              0x7000          /* the common block and the six channels' */
 
 #define GLOBAL_CONTROL          0x000
@@ -174,7 +183,7 @@ static const int type_of_channel[8] = { 2, 4, 5, 1, 3, 0, -1, -1 };
 static const char *const type_name[6] = { "G0", "G1", "VG0", "VG1", "VGF0", "VGF1" };
 
 static vm_offset_t decon, dpp, dma;
-static int probed;                      /* 0 until probed; 1 if the DECON is as expected; -1 if not (nothing written) */
+static int probed;                      /* 1: the DECON is as expected; -1: it is not, nothing is written */
 static unsigned win, boot_type;         /* the boot loader's window and its channel's block */
 static uint32_t boot_base, boot_data_path_1;
 static int mode;                        /* 0 the boot loader's, 1 flip on its channel, 2 VGF0's scaler */
@@ -225,14 +234,24 @@ hakios_scanout_probe(uint64_t fb_phys, uint32_t width, uint32_t height, uint32_t
 	uint32_t gc, trig, path0, path1, frames, base, img, on = 0;
 	int type;
 
-	if (!HAKIOS_SOC_HAS(DECON_PA)) {
-		return -1;
-	}
-
 	if (probed != 0) {
 		return probed > 0 ? 0 : -1;
 	}
 	probed = -1;
+	{
+		DTEntry arm_io;
+		void const *prop = NULL;
+		unsigned int prop_size = 0;
+		if (SecureDTLookupEntry(0, "/arm-io", &arm_io) == kSuccess &&
+		    SecureDTGetProperty(arm_io, "compatible", &prop, &prop_size) == kSuccess &&
+		    prop_size >= sizeof("samsung,exynos8895-io") &&
+		    strncmp((const char *)prop, "samsung,exynos8895-io", sizeof("samsung,exynos8895-io") - 1) == 0) {
+			is_8895 = true;
+			decon_pa = 0x12860000UL;
+			dpp_pa = 0x12850000UL;
+			dma_pa = 0x128B0000UL;
+		}
+	}
 	if (fb_phys != 0xCC000000ULL || width != 1440 || height != 2960 || rowbytes != 1440 * 4) {
 		say("exynos_dpu: the boot framebuffer is at %#llx, %ux%u, %u bytes a row: not the S9's (0xcc000000, "
 		    "1440x2960): the DECON is left alone\n", fb_phys, width, height, rowbytes);
@@ -290,10 +309,21 @@ hakios_scanout_probe(uint64_t fb_phys, uint32_t width, uint32_t height, uint32_t
 	boot_data_path_1 = path1;
 	channel_type = boot_type;
 	probed = 1;
+	{
+		uint32_t smmu0 = 0, smmu1 = 0;
+		if (decon_pa == 0x12860000UL) {
+			vm_offset_t m0 = ml_io_map(0x12900000UL, 0x1000);
+			vm_offset_t m1 = ml_io_map(0x12910000UL, 0x1000);
+			if (m0) smmu0 = rd(m0, 0);
+			if (m1) smmu1 = rd(m1, 0);
+		}
+		hakios_keep("exynos_dpu: DECON %#lx win %u on %s (ctl %x trig %x p0 %x p1 %x smmu %x/%x)", decon_pa, win,
+		    type_name[boot_type], gc, trig, path0, path1, smmu0, smmu1);
+	}
 	say("exynos_dpu: probe: as expected (window %u on %s reading the boot framebuffer, command mode, running; the "
 	    "boot channel's IDMA enable reads %x, not checked): flips and the scaler may be asked for\n", win,
 	    type_name[boot_type], rd(idma(boot_type), IDMA_ENABLE));
-	/* the pool slots are listed in scan_slots[] order (below); layout in sys/hakios.exynos9810_mem.h */
+	/* (sys/hakios.exynos9810_mem.h; scan_slots[] below, in the same order) */
 	say("exynos_dpu: memory: scan-out buffers %#llx-%#llx, fb_zc's pool four slots of 12 MB at %#llx %#llx %#llx %#llx "
 	    "(all below %#llx)\n", EXYNOS9810_MEM_DPU_SCAN_PA, EXYNOS9810_MEM_DPU_SCAN_END - 1, EXYNOS9810_MEM_DPU_POOL2_PA,
 	    EXYNOS9810_MEM_DPU_POOL0_PA, EXYNOS9810_MEM_DPU_POOL1_PA, EXYNOS9810_MEM_DPU_POOL1_PA + (12ULL << 20),
@@ -302,25 +332,24 @@ hakios_scanout_probe(uint64_t fb_phys, uint32_t width, uint32_t height, uint32_t
 }
 
 /*
- * Where the scan-out's buffers go. The DECON's DMA takes 32-bit addresses, and none of this kernel's memory is below
- * 4 GB on the S9 (the loader gives XNU the bank from 0x880000000 up; IOKit's "below 4 GB" never succeeds there). The
- * buffers go in the lower bank, in the gap of the phone's device tree between the moved payload and the panic log
- * (0xD0000000 - 0xD3FFFFFF) and secure_camera (0xE1900000): no reserved-memory node, outside XNU's RAM, and used by
- * neither payload layout (devices/starlte/README.md, the memory table). Not 0xF0000000 and up, which holds the Shannon
- * modem's region (modem_if, cp_ram_logging) and then ABOX's. `count` buffers of `bytes` each from 0xD4000000, at least
- * 64 KB apart; physical addresses, the caller maps them (write-combined). 0 if they fit.
+ * Where the scan-out's buffers can be: the DECON's DMA takes 32-bit addresses, and none of this kernel's own memory is
+ * below 4 GB on the S9 (the loader gives XNU the bank from 0x880000000 on; IOKit's "below 4 GB" never succeeds there).
+ * In the lower bank, the gap of the phone's device tree between the moved payload and panic log (0xD0000000 -
+ * 0xD3FFFFFF, kernel PR 144) and secure_camera (0xE1900000): no reserved-memory node, outside XNU's RAM, used by
+ * neither payload layout (the memory table of hakios-starlte's README, starlte PR 27). Not 0xF0000000 and above: the
+ * Shannon modem's region (modem_if, cp_ram_logging), then ABOX's. `count` buffers of `bytes` each from 0xD4000000,
+ * 64 KB apart at least; physical addresses, the caller maps them (write-combined). 0 if they fit.
  */
 #define SCAN_MEMORY_PA          EXYNOS9810_MEM_DPU_SCAN_PA      /* 0xD4000000 (sys/hakios.exynos9810_mem.h) */
 #define SCAN_MEMORY_END         EXYNOS9810_MEM_DPU_SCAN_END     /* 0xD7000000 */
 /*
- * The buffers above take 34 MB at most (the fb_flip buffers of the panel's size) of their 48 MB. fb_zc has a pool of
- * its own: the window server's display surfaces are made from it (MiniIOSurface.cpp), so VGF0 scans out the surface
- * CoreAnimation drew the frame into, and nothing is copied (MiniIOMobileFramebuffer.cpp). Slots are 12 MB, one surface
- * each: the iPhone's 1125 x 2436 at 4544 or 4608 bytes a row is 11 MB. Four slots sit in the three free pieces of the
- * gap below 0xE0000000 (sys/hakios.exynos9810_mem.h). Anything drawn from 0xE0000000 up does not reach the panel: a slot
- * at 0xDF800000 that ran over it showed the bottom quarter of every other frame black. CoreAnimation keeps two display
- * surfaces, which take the first two slots, 0xDEC00000 and 0xD7000000: both are pieces the display has scanned out of
- * before.
+ * The buffers above take 34 MB at most (fb_flip's of the panel's size) of their 48 MB. fb_zc has a pool of its own: the
+ * window server's own display surfaces are made of it (MiniIOSurface.cpp), so that VGF0 scans out the very surface
+ * CoreAnimation's frame was drawn into, and nothing is copied (MiniIOMobileFramebuffer.cpp). Slots of 12 MB, one surface
+ * each: the iPhone's 1125 x 2436 at 4544 or 4608 bytes a row is 11 MB. Four slots, in the three free pieces of the gap
+ * below 0xE0000000 (sys/hakios.exynos9810_mem.h): what is drawn from there up does not reach the panel, and a slot that
+ * ran over it (0xDF800000, PR 165's second) showed the bottom quarter of every other frame black. CoreAnimation keeps
+ * two display surfaces: they take the first two, 0xDEC00000 and 0xD7000000, pieces the display has scanned out of before.
  */
 #define SCAN_SLOT               (12ULL << 20)
 static const uint64_t scan_slots[] = {
@@ -409,10 +438,7 @@ hakios_scanout_uncarve(uint64_t phys)
 	}
 }
 
-/*
- * Is `phys` in the pool? (The Mali's tables take it, though the kernel does not manage it: drivers/gpu/mali/
- * hakios.mali.c.)
- */
+/* Is `phys` in the pool? (The Mali's tables take it, though the kernel does not manage it: drivers/gpu/hakios.mali.c.) */
 int
 hakios_scanout_carved(uint64_t phys)
 {
@@ -420,57 +446,8 @@ hakios_scanout_carved(uint64_t phys)
 }
 
 /*
- * fb_psr state: psr_ms the idle limit in ms (0 off), psr_last_frame the time of the last frame, and psr_masked
- * whether the TE trigger is masked.
- */
-static uint32_t psr_ms;
-static thread_call_t psr_call;
-static uint64_t psr_last_frame;
-static bool psr_masked;
-static void plane_off(void);            /* fb_planes (below): the lower window off at the next update */
-
-/* a frame is coming: unmask the trigger before the shadow update is requested, or that update is never taken */
-static void
-psr_wake(void)
-{
-	if (psr_ms == 0) {
-		return;
-	}
-	__atomic_store_n(&psr_last_frame, mach_absolute_time(), __ATOMIC_RELEASE);
-	if (__atomic_exchange_n(&psr_masked, false, __ATOMIC_ACQ_REL)) {
-		wr(decon, TRIG_CONTROL, rd(decon, TRIG_CONTROL) & ~HW_TRIG_MASKED);
-		__asm__ volatile ("dsb sy" ::: "memory");
-	}
-}
-
-static void
-psr_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
-{
-	uint64_t now = mach_absolute_time(), idle, deadline, ns;
-
-	if (psr_ms == 0) {
-		return;
-	}
-	idle = now - __atomic_load_n(&psr_last_frame, __ATOMIC_ACQUIRE);
-	absolutetime_to_nanoseconds(idle, &ns);
-	if (mode == 2 && !__atomic_load_n(&psr_masked, __ATOMIC_ACQUIRE) && ns >= (uint64_t)psr_ms * NSEC_PER_MSEC &&
-	    rd(decon, SHADOW_REQ) == 0) {
-		__atomic_store_n(&psr_masked, true, __ATOMIC_RELEASE);
-		wr(decon, TRIG_CONTROL, rd(decon, TRIG_CONTROL) | HW_TRIG_MASKED);
-		__asm__ volatile ("dsb sy" ::: "memory");
-		/* a frame that arrived while masking may have seen the trigger unmasked: unmask again, so its update goes out */
-		if (rd(decon, SHADOW_REQ) != 0) {
-			__atomic_store_n(&psr_masked, false, __ATOMIC_RELEASE);
-			wr(decon, TRIG_CONTROL, rd(decon, TRIG_CONTROL) & ~HW_TRIG_MASKED);
-		}
-	}
-	clock_interval_to_deadline(psr_ms < 500 ? psr_ms : 500, NSEC_PER_MSEC, &deadline);
-	thread_call_enter_delayed(psr_call, deadline);
-}
-
-/*
- * fb_zc: VGF0 scans out a surface of the pool from the next refresh on. rowbytes is the row length (the display's size
- * stays as attached). As for hakios_scanout_flip(), the caller has waited for any earlier shadow update to be taken.
+ * fb_zc: VGF0 to scan out a surface of the pool from the next refresh on, `rowbytes` a row (its size stays the
+ * display's, as attached). As hakios_scanout_flip(): the caller has waited for the flip before to be taken.
  */
 int
 hakios_scanout_show(uint64_t phys, uint32_t rowbytes)
@@ -481,15 +458,13 @@ hakios_scanout_show(uint64_t phys, uint32_t rowbytes)
 	    rowbytes / 4 < (rd(idma(channel_type), IDMA_IMG_SIZE) & 0x3fff) || rowbytes / 4 > 0xffff) {
 		return -1;
 	}
-	psr_wake();
 	i = idma(channel_type);
 	if (rowbytes != shown_rowbytes) {
 		wr(i, IDMA_SRC_SIZE, (rd(i, IDMA_SRC_SIZE) & 0xffff0000u) | (rowbytes / 4));
 		shown_rowbytes = rowbytes;
 	}
 	wr(i, IDMA_BASE_Y, (uint32_t)phys);
-	wr(i, IDMA_BASE_C, (uint32_t)phys);
-	plane_off();                            /* (fb_planes: one layer again) */
+	wr(i, IDMA_BASE_C, is_8895 ? 0u : (uint32_t)phys);
 	__asm__ volatile ("dsb sy" ::: "memory");
 	wr(decon, SHADOW_REQ, rd(decon, SHADOW_REQ) | SHADOW_ALL);
 	return 0;
@@ -515,16 +490,14 @@ hakios_scanout_flip(unsigned index)
 	if (mode == 0 || index >= nbuffers) {
 		return -1;
 	}
-	psr_wake();
 	i = idma(channel_type);
 	if (mode == 2 && shown_rowbytes != scan_rowbytes) {
-		/* returning from a pool surface, whose rows may be shorter */
+		/* (back from a surface of fb_zc's, whose rows may be shorter) */
 		wr(i, IDMA_SRC_SIZE, (rd(i, IDMA_SRC_SIZE) & 0xffff0000u) | (scan_rowbytes / 4));
 		shown_rowbytes = scan_rowbytes;
 	}
 	wr(i, IDMA_BASE_Y, (uint32_t)buffers[index]);
-	wr(i, IDMA_BASE_C, (uint32_t)buffers[index]);
-	plane_off();                            /* (fb_planes: a frame drawn whole) */
+	wr(i, IDMA_BASE_C, is_8895 ? 0u : (uint32_t)buffers[index]);
 	__asm__ volatile ("dsb sy" ::: "memory");
 	wr(decon, SHADOW_REQ, rd(decon, SHADOW_REQ) | SHADOW_ALL);
 	return 0;
@@ -549,326 +522,89 @@ cubic(int k, int t)
 	return (int)((w * 512 + (w >= 0 ? 4096 : -4096)) / 8192);
 }
 
-/* the nine phases of the four taps (pixels -1 .. 2), each row 512 */
+/* the nine phases of the four taps (pixels -1 .. 2), each row 512 (9810) or 128 (8895) */
 static void
-coefficients(int16_t table[9][4])
+coefficients(int16_t table[9][4], int scale)
 {
 	for (int t = 0; t < 9; t++) {
 		int sum = 0;
 
 		for (int k = 0; k < 4; k++) {
-			table[t][k] = (int16_t)cubic(k - 1, t);
+			int w = cubic(k - 1, t);
+			if (scale == 128) {
+				w = (w + (w >= 0 ? 2 : -2)) / 4;
+			}
+			table[t][k] = (int16_t)w;
 			sum += table[t][k];
 		}
-		/* the rounding remainder goes to the middle tap: pixel 0, or pixel 1 at phase 8 */
-		table[t][t < 8 ? 1 : 2] += (int16_t)(512 - sum);
+		/* what rounding left over goes to the nearer of the middle two */
+		table[t][t < 8 ? 1 : 2] += (int16_t)(scale - sum);
 	}
-}
-
-/* the scaler's taps: Catmull-Rom, both banks */
-static void
-setup_taps(vm_offset_t d)
-{
-	int16_t c[9][4];
-
-	coefficients(c);
-	for (unsigned x = 0; x < 2; x++) {
-		for (unsigned n = 0; n < 9; n++) {
-			/* 8 taps across: pixel 0 is tap 3, so the four are taps 2 to 5; 4 down: pixel 0 is tap 1 */
-			for (unsigned s = 0; s < 8; s++) {
-				int v = s >= 2 && s <= 5 ? c[n][s - 2] : 0;
-
-				wr(d, DPP_H_COEF(n, s, x), (uint32_t)v & 0x7ff);
-			}
-			for (unsigned s = 0; s < 4; s++) {
-				wr(d, DPP_V_COEF(n, s, x), (uint32_t)c[n][s] & 0x7ff);
-			}
-		}
-	}
-}
-
-/* the scaler's ratios and start positions for sw x sh to dw x dh */
-static void
-setup_ratio(vm_offset_t d, uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh)
-{
-	wr(d, DPP_H_RATIO, (uint32_t)(((uint64_t)sw << 20) / dw));
-	wr(d, DPP_V_RATIO, (uint32_t)(((uint64_t)sh << 20) / dh));
-	wr(d, DPP_YH_POS, (uint32_t)(int32_t)((((int64_t)sw - dw) << 20) / (2 * (int64_t)dw)));
-	wr(d, DPP_YV_POS, (uint32_t)(int32_t)((((int64_t)sh - dh) << 20) / (2 * (int64_t)dh)));
-	wr(d, DPP_CH_POS, (uint32_t)(int32_t)((((int64_t)sw - dw) << 20) / (2 * (int64_t)dw)));
-	wr(d, DPP_CV_POS, (uint32_t)(int32_t)((((int64_t)sh - dh) << 20) / (2 * (int64_t)dh)));
 }
 
 static void
 setup_scaler(vm_offset_t d, uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh)
 {
 	int16_t c[9][4];
+	uint32_t cmask = is_8895 ? 0x1ffu : 0x7ffu;
 
-	coefficients(c);
-	setup_taps(d);
-	setup_ratio(d, sw, sh, dw, dh);
+	coefficients(c, is_8895 ? 128 : 512);
+	for (unsigned x = 0; x < 2; x++) {
+		for (unsigned n = 0; n < 9; n++) {
+			/* 8 taps across: pixel 0 is tap 3, so the four are taps 2 to 5; 4 down: pixel 0 is tap 1 */
+			for (unsigned s = 0; s < 8; s++) {
+				int v = s >= 2 && s <= 5 ? c[n][s - 2] : 0;
+
+				wr(d, DPP_H_COEF(n, s, x), (uint32_t)v & cmask);
+			}
+			for (unsigned s = 0; s < 4; s++) {
+				wr(d, DPP_V_COEF(n, s, x), (uint32_t)c[n][s] & cmask);
+			}
+		}
+	}
+	wr(d, DPP_H_RATIO, (uint32_t)(((uint64_t)sw << 20) / dw));
+	wr(d, DPP_V_RATIO, (uint32_t)(((uint64_t)sh << 20) / dh));
+	wr(d, DPP_YH_POS, (uint32_t)(int32_t)((((int64_t)sw - dw) << 20) / (2 * (int64_t)dw)));
+	wr(d, DPP_YV_POS, (uint32_t)(int32_t)((((int64_t)sh - dh) << 20) / (2 * (int64_t)dh)));
+	wr(d, DPP_CH_POS, (uint32_t)(int32_t)((((int64_t)sw - dw) << 20) / (2 * (int64_t)dw)));
+	wr(d, DPP_CV_POS, (uint32_t)(int32_t)((((int64_t)sh - dh) << 20) / (2 * (int64_t)dh)));
 	say("exynos_dpu: VGF0 scaler: %ux%u to %ux%u, ratio %x/%x, phases %d/%d, Catmull-Rom taps at half a pixel "
 	    "%d %d %d %d\n", sw, sh, dw, dh, rd(d, DPP_H_RATIO), rd(d, DPP_V_RATIO), (int32_t)rd(d, DPP_YH_POS),
 	    (int32_t)rd(d, DPP_YV_POS), c[8][0], c[8][1], c[8][2], c[8][3]);
 }
 
 /*
- * fb_planes: two of the DECON's windows (MiniIOMobileFramebuffer.cpp, planeShow()). CoreAnimation hands the display a
- * layer it detached from its picture (a CAMetalLayer's drawable) under the window server's surface, which is clear over
- * it. The window server's surface stays where fb_zc puts it, on the boot loader's window (5, the top one) and VGF0, now
- * blended by its premultiplied alpha: the DPP takes the alpha of every pixel and the window's function is the user-defined
- * one with Cr = Cf + (1 - Af) Cb, Ar = Af + (1 - Af) Ab. The detached layer, copied by the processor into a buffer of
- * the scan-out's at its place on the display, goes on a window below it (PLANE_WIN) through the other channel that has
- * a scaler, VGF1, enlarged to its rectangle on the panel and copied there as it is (function COPY). Both windows change
- * at the same shadow update, so no refresh shows one layer's new picture with the other's old one. hakios_scanout_show()
- * and hakios_scanout_flip() take the lower window away in the update they ask for.
- *
- * The first time, VGF1 is set up and tried unseen: the lower window is turned on under the top one while that is still
- * opaque (alpha per frame, 255), three refreshes are waited for and VGF1's error state is read, as attach_vgf0() does.
- * Only then is the top window made to blend. Any error, and the planes are never asked for again (-1: the caller blends
- * on the processor, as before).
- *
- * Registers (Samsung's dpu_9810, regs-decon.h, decon_reg.c: decon_reg_set_win_bnd_function, decon_reg_set_win_enable;
- * regs-dpp.h, dpp_reg.c: dpp_reg_set_alpha_sel, dma_reg_set_buf_offset): WIN_CONTROL_0 0x1000 + 0x30 w (alpha 1 at
- * bits 24-31, alpha 0 at 16-23, the function at 8-11: 1 COPY, 0xD user-defined; the alpha-mult source at 0-1, 2 the
- * foreground's alpha), WIN_CONTROL_1 0x1004 + 0x30 w (the coefficients of the FG colour, BG colour, FG alpha and BG
- * alpha at bits 24, 16, 8 and 0: 1 one, 3 one minus the foreground's alpha), WIN_START_TIME_CONTROL 0x1018 + 0x30 w;
- * DATA_PATH_CONTROL_0 bits 4w (window on) and 4w+1 (window filled with a colour); the blender's background colour
- * BLENDER_BG_IMAGE_COLOR_0/1 0x208/0x20C (alpha at 16, red at 0; green at 16, blue at 0); DPP_IN_CON bit 3 (the alpha
- * per pixel); the HDR block's DPP_VGRF_HDR_CON 0x600 (VGF1 has one: off); IDMA_SRC_OFFSET (y at 16, x at 0).
+ * The DECON's frames held (its HW trigger, TE, masked) or let go again: for the panel driver while it sends commands
+ * around a sleep (hakios.s6e3ha8.c), so that no frame is in flight on the link while the panel is put to sleep, woken
+ * and set up again -- Samsung's suspend and resume stop the DECON before they talk to the panel. Held: the frame
+ * already started ends first (waited for: a frame and more). Hypothesis S2 of step 95: commands sent in the middle of a
+ * frame's transfer left the woken panel with black lines.
  */
-#define PLANE_WIN               4
-#define IDMA_VGF1               5
-#define CHANNEL_VGF1            2
-#define WIN_CONTROL_0(w)        (0x1000 + 0x30 * (w))
-#define WIN_CONTROL_1(w)        (0x1004 + 0x30 * (w))
-#define WIN_START_TIME(w)       (0x1018 + 0x30 * (w))
-#define  WIN_OPAQUE_COPY        (0xffu << 24 | 0xffu << 16 | 0x1u << 8 | 2u)
-#define  WIN_OPAQUE_USER        (0xffu << 24 | 0xffu << 16 | 0xdu << 8 | 2u)
-#define  WIN_PREMULTIPLIED      (1u << 24 | 3u << 16 | 1u << 8 | 3u)
-#define WIN_BITS(w)             (3u << (4 * (w)))
-#define BG_COLOR_0              0x208
-#define BG_COLOR_1              0x20C
-#define DPP_ALPHA_PIXEL         (1u << 3)
-#define DPP_HDR_CON             0x600
+void hakios_scanout_hold(int hold);
 
-static int planes;                      /* 0 not set up yet, 1 set up and tried, -1 failed: not again */
-static bool plane_on;                   /* the lower window is on, or will be at the update asked for */
-static uint32_t saved_ctl0, saved_ctl1, saved_dpp_in, saved_bg0, saved_bg1;
-static uint32_t plane_scaled[4];        /* the lower layer's size and its size on the panel, as VGF1's scaler has them */
-
-/* (fb_planes) the lower window off at the next shadow update, which the caller asks for */
-static void
-plane_off(void)
+void
+hakios_scanout_hold(int hold)
 {
-	if (plane_on) {
-		wr(decon, DATA_PATH_0, rd(decon, DATA_PATH_0) & ~WIN_BITS(PLANE_WIN));
-		plane_on = false;
-	}
-}
+	uint32_t trig;
 
-/* VGF1 to read w x h at x, y of `lower` (rowbytes a row, `rows` rows), enlarged to px0, py0 - px1, py1 of the panel */
-static void
-plane_place(uint64_t lower, uint32_t rowbytes, uint32_t rows, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-    uint32_t px0, uint32_t py0, uint32_t px1, uint32_t py1)
-{
-	vm_offset_t i = idma(IDMA_VGF1), d = dppc(IDMA_VGF1);
-	uint32_t dw = px1 - px0, dh = py1 - py0;
-
-	wr(i, IDMA_SRC_SIZE, rows << 16 | (rowbytes / 4));
-	wr(i, IDMA_SRC_OFFSET, y << 16 | x);
-	wr(i, IDMA_IMG_SIZE, h << 16 | w);
-	wr(i, IDMA_BASE_Y, (uint32_t)lower);
-	wr(i, IDMA_BASE_C, (uint32_t)lower);
-	wr(d, DPP_IMG_SIZE, h << 16 | w);
-	wr(d, DPP_SCALED_SIZE, dh << 16 | dw);
-	if (plane_scaled[0] != w || plane_scaled[1] != h || plane_scaled[2] != dw || plane_scaled[3] != dh) {
-		setup_ratio(d, w, h, dw, dh);
-		plane_scaled[0] = w;
-		plane_scaled[1] = h;
-		plane_scaled[2] = dw;
-		plane_scaled[3] = dh;
+	if (probed <= 0) {
+		return;
 	}
-	wr(decon, WIN_START(PLANE_WIN), py0 << 16 | px0);
-	wr(decon, WIN_END(PLANE_WIN), (py1 - 1) << 16 | (px1 - 1));
-	if (!plane_on) {
-		wr(decon, DATA_PATH_0, (rd(decon, DATA_PATH_0) & ~WIN_BITS(PLANE_WIN)) | 1u << (4 * PLANE_WIN));
-		plane_on = true;
+	trig = rd(decon, TRIG_CONTROL);
+	if (hold) {
+		wr(decon, TRIG_CONTROL, trig | HW_TRIG_MASKED);
+		IOSleep(20);            /* (a frame at 60 Hz, and more: the one under way finished) */
+	} else {
+		wr(decon, TRIG_CONTROL, trig & ~HW_TRIG_MASKED);
 	}
-}
+	{
+		static int said;
 
-/* The first time: VGF1 set up, tried under the still opaque top window, and the top window made to blend. 0 if it works. */
-static int
-plane_setup(uint64_t lower, uint32_t rowbytes, uint32_t rows, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-    uint32_t px0, uint32_t py0, uint32_t px1, uint32_t py1)
-{
-	vm_offset_t vi = idma(IDMA_VGF0), vd = dppc(IDMA_VGF0), i = idma(IDMA_VGF1), d = dppc(IDMA_VGF1);
-	uint32_t path0 = rd(decon, DATA_PATH_0), path1 = rd(decon, DATA_PATH_1), frames, errors_i, errors_d, irq_i, irq_d;
-
-	if (win <= PLANE_WIN || channel_type != IDMA_VGF0 || (path0 & WIN_BITS(PLANE_WIN)) || (rd(i, IDMA_ENABLE) & OP_BUSY)) {
-		say("exynos_dpu: fb_planes: not set up (window %u on %s, window %u %s, VGF1 %s): the layers are blended on the "
-		    "processor\n", win, type_name[channel_type], PLANE_WIN, (path0 & WIN_BITS(PLANE_WIN)) ? "on" : "off",
-		    (rd(i, IDMA_ENABLE) & OP_BUSY) ? "busy" : "idle");
-		return -1;
-	}
-	for (unsigned k = 0; k < WINDOWS; k++) {
-		if (((path1 >> (4 * k)) & 7) == CHANNEL_VGF1 && (path0 & (1u << (4 * k)))) {
-			say("exynos_dpu: fb_planes: VGF1 is window %u's already: not set up\n", k);
-			return -1;
+		if (said++ < 6) {
+			say("exynos_dpu: the DECON's frames %s (trigger %x -> %x)\n", hold ? "held (TE masked)" : "let go", trig,
+			    rd(decon, TRIG_CONTROL));
 		}
 	}
-	dump_channel("fb_planes, before,", IDMA_VGF1);
-	/* IDMA: VGF0's format and bus settings */
-	wr(i, IDMA_IN_CON, rd(vi, IDMA_IN_CON) & IN_CON_KEEP);
-	wr(i, IDMA_OUT_CON, rd(vi, IDMA_OUT_CON));
-	wr(i, IDMA_DEADLOCK, rd(vi, IDMA_DEADLOCK));
-	wr(i, IDMA_BUS_CON, rd(vi, IDMA_BUS_CON));
-	wr(i, IDMA_GATING, rd(vi, IDMA_GATING));
-	wr(i, IDMA_REQ_DEST, rd(vi, IDMA_REQ_DEST));
-	/* DPP: ARGB, the alpha per frame (the window copies), no HDR; the scaler's taps, as VGF0's */
-	wr(d, DPP_IN_CON, (rd(d, DPP_IN_CON) & ~DPP_IN_KEEP) | (rd(vd, DPP_IN_CON) & 7));
-	wr(d, DPP_HDR_CON, 0);
-	setup_taps(d);
-	wr(d, DPP_GATING, rd(vd, DPP_GATING));
-	memset(plane_scaled, 0, sizeof(plane_scaled));
-	/* the window: VGF1, copied as it is, at the top window's start time */
-	wr(decon, WIN_CONTROL_0(PLANE_WIN), WIN_OPAQUE_COPY);
-	wr(decon, WIN_START_TIME(PLANE_WIN), rd(decon, WIN_START_TIME(win)));
-	wr(decon, DATA_PATH_1, (path1 & ~(7u << (4 * PLANE_WIN))) | (uint32_t)CHANNEL_VGF1 << (4 * PLANE_WIN));
-	plane_on = false;
-	plane_place(lower, rowbytes, rows, x, y, w, h, px0, py0, px1, py1);
-	wr(i, IDMA_ENABLE, rd(i, IDMA_ENABLE) | SFR_UPDATE_FORCE);
-	wr(d, DPP_ENABLE, rd(d, DPP_ENABLE) | SFR_UPDATE_FORCE);
-	__asm__ volatile ("dsb sy" ::: "memory");
-	frames = rd(decon, FRAME_COUNT);
-	psr_wake();
-	wr(decon, SHADOW_REQ, rd(decon, SHADOW_REQ) | SHADOW_ALL);
-	if (wait_taken(100) != 0) {
-		say("exynos_dpu: fb_planes: the DECON did not take the lower window in 100 ms\n");
-		goto off;
-	}
-	for (unsigned ms = 0; ms < 100 && rd(decon, FRAME_COUNT) - frames < 3; ms++) {
-		psr_wake();
-		IOSleep(1);
-	}
-	errors_i = rd(i, IDMA_CFG_ERR) & 0x7ff;
-	errors_d = rd(d, DPP_CFG_ERR) & 0x1f;
-	irq_i = rd(i, IDMA_IRQ) & IDMA_IRQ_ERRORS;
-	irq_d = rd(d, DPP_IRQ) & DPP_IRQ_ERRORS;
-	dump_channel("fb_planes, tried,", IDMA_VGF1);
-	say("exynos_dpu: fb_planes: VGF1 after %u refreshes under the opaque window %u: IDMA configuration errors %x, DPP's %x, "
-	    "IDMA error status %x, DPP's %x; window %u control %x/%x, start time %x, background %x/%x\n",
-	    rd(decon, FRAME_COUNT) - frames, win, errors_i, errors_d, irq_i, irq_d, win, rd(decon, WIN_CONTROL_0(win)),
-	    rd(decon, WIN_CONTROL_1(win)), rd(decon, WIN_START_TIME(win)), rd(decon, BG_COLOR_0), rd(decon, BG_COLOR_1));
-	if (errors_i || errors_d || irq_i || irq_d) {
-		goto off;
-	}
-	/* the top window blends by the alpha of its pixels, over a black background where no window is */
-	saved_ctl0 = rd(decon, WIN_CONTROL_0(win));
-	saved_ctl1 = rd(decon, WIN_CONTROL_1(win));
-	saved_dpp_in = rd(vd, DPP_IN_CON);
-	saved_bg0 = rd(decon, BG_COLOR_0);
-	saved_bg1 = rd(decon, BG_COLOR_1);
-	wr(decon, BG_COLOR_0, saved_bg0 & ~0x3ffu);
-	wr(decon, BG_COLOR_1, 0);
-	wr(decon, WIN_CONTROL_1(win), WIN_PREMULTIPLIED);
-	wr(decon, WIN_CONTROL_0(win), WIN_OPAQUE_USER);
-	wr(vd, DPP_IN_CON, saved_dpp_in | DPP_ALPHA_PIXEL);
-	say("exynos_dpu: fb_planes: a detached layer goes on window %u through VGF1 under window %u, which blends by the alpha "
-	    "of its pixels\n", PLANE_WIN, win);
-	return 0;
-off:
-	plane_off();
-	__asm__ volatile ("dsb sy" ::: "memory");
-	wr(decon, SHADOW_REQ, rd(decon, SHADOW_REQ) | SHADOW_ALL);
-	(void)wait_taken(100);
-	say("exynos_dpu: fb_planes: VGF1 not usable: the layers are blended on the processor\n");
-	return -1;
-}
-
-/* (fb_planes) the top window as the boot loader had it, the lower one off: at the update the caller asks for */
-static void
-plane_restore(void)
-{
-	plane_off();
-	if (planes > 0) {
-		wr(decon, WIN_CONTROL_0(win), saved_ctl0);
-		wr(decon, WIN_CONTROL_1(win), saved_ctl1);
-		wr(dppc(IDMA_VGF0), DPP_IN_CON, saved_dpp_in);
-		wr(decon, BG_COLOR_0, saved_bg0);
-		wr(decon, BG_COLOR_1, saved_bg1);
-		planes = 0;
-	}
-}
-
-/*
- * fb_planes: from the next refresh on, `upper` (a surface of the pool, the display's size, upper_rowbytes a row) on the
- * top window, and under it w x h at x, y of `lower` (a buffer of the scan-out's, the display's size, lower_rowbytes a
- * row) at its place, both enlarged to the panel. As for hakios_scanout_show(), the caller has waited for any earlier
- * shadow update to be taken. 0 if asked for; -1 if this one cannot be (its rectangle), -2 if none can (the windows could
- * not be set up): the caller blends on the processor.
- */
-int
-hakios_scanout_planes(uint64_t upper, uint32_t upper_rowbytes, uint64_t lower, uint32_t lower_rowbytes, uint32_t x,
-    uint32_t y, uint32_t w, uint32_t h)
-{
-	vm_offset_t ui;
-	uint32_t img, sw, sh, pw, ph, px0, py0, px1, py1, dw, dh;
-
-	if (planes < 0) {
-		return -2;
-	}
-	/*
-	 * Only on the S9+ (star2lte), where it was run (scion-kernel docs/metal.md, build 67). Any other phone answers "not at
-	 * all", and MiniIOMobileFramebuffer blends the two layers on the processor as before: a second DECON window has not
-	 * been run on the S9 or the Note9.
-	 */
-	if (strcmp(HAKIOS_DEVICE, "star2lte") != 0) {
-		planes = -1;
-		return -2;
-	}
-	if (mode != 2 || channel_type != IDMA_VGF0) {
-		return -1;
-	}
-	ui = idma(channel_type);
-	img = rd(ui, IDMA_IMG_SIZE);
-	sw = img & 0x3fff;
-	sh = img >> 16 & 0x3fff;
-	pw = (rd(decon, WIN_END(win)) & 0x3fff) + 1;
-	ph = (rd(decon, WIN_END(win)) >> 16 & 0x3fff) + 1;
-	if ((upper & 0xff) || (upper_rowbytes & 3) || !hakios_scanout_carved(upper) || upper_rowbytes / 4 < sw ||
-	    upper_rowbytes / 4 > 0xffff || (lower & 0xff) || lower == 0 || (lower >> 32) || (lower_rowbytes & 3) ||
-	    lower_rowbytes / 4 > 0xffff || sw == 0 || sh == 0 || (uint64_t)x + w > sw || (uint64_t)y + h > sh ||
-	    lower_rowbytes / 4 < x + w) {
-		return -1;
-	}
-	px0 = (uint32_t)((uint64_t)x * pw / sw);
-	py0 = (uint32_t)((uint64_t)y * ph / sh);
-	px1 = (uint32_t)(((uint64_t)x + w) * pw / sw);
-	py1 = (uint32_t)(((uint64_t)y + h) * ph / sh);
-	dw = px1 - px0;
-	dh = py1 - py0;
-	/* (dpp.h's limits: 16 pixels at least, scaled from half to eight times) */
-	if (w < 16 || h < 16 || dw < 16 || dh < 16 || w > 2 * dw || h > 2 * dh || dw > 8 * w || dh > 8 * h) {
-		return -1;
-	}
-	if (planes == 0) {
-		planes = plane_setup(lower, lower_rowbytes, sh, x, y, w, h, px0, py0, px1, py1) == 0 ? 1 : -1;
-		if (planes < 0) {
-			return -2;
-		}
-	}
-	psr_wake();
-	if (upper_rowbytes != shown_rowbytes) {
-		wr(ui, IDMA_SRC_SIZE, (rd(ui, IDMA_SRC_SIZE) & 0xffff0000u) | (upper_rowbytes / 4));
-		shown_rowbytes = upper_rowbytes;
-	}
-	wr(ui, IDMA_BASE_Y, (uint32_t)upper);
-	wr(ui, IDMA_BASE_C, (uint32_t)upper);
-	plane_place(lower, lower_rowbytes, sh, x, y, w, h, px0, py0, px1, py1);
-	__asm__ volatile ("dsb sy" ::: "memory");
-	wr(decon, SHADOW_REQ, rd(decon, SHADOW_REQ) | SHADOW_ALL);
-	return 0;
 }
 
 /* back to the boot loader's channel and buffer */
@@ -878,11 +614,12 @@ hakios_scanout_detach(const char *why)
 	if (probed <= 0 || mode == 0) {
 		return;
 	}
+	hakios_keep("exynos_dpu: detach (%s)", why);
 	say("exynos_dpu: back to the boot loader's window (%s)\n", why);
-	psr_wake();
-	plane_restore();
-	psr_ms = 0;
 	if (mode == 2) {
+		if (is_8895) {
+			wr(decon, DATA_PATH_0, 1u << (4 * win));
+		}
 		wr(decon, DATA_PATH_1, boot_data_path_1);
 	}
 	wr(idma(boot_type), IDMA_BASE_Y, boot_base);
@@ -891,15 +628,25 @@ hakios_scanout_detach(const char *why)
 	wr(decon, SHADOW_REQ, rd(decon, SHADOW_REQ) | SHADOW_ALL);
 	if (wait_taken(100) != 0) {
 		say("exynos_dpu: the DECON has not taken it after 100 ms (shadow request %x)\n", rd(decon, SHADOW_REQ));
+		if (is_8895) {
+			wr(decon, GLOBAL_CONTROL, rd(decon, GLOBAL_CONTROL) & ~GC_RUN);
+			wr(decon, SHADOW_REQ, rd(decon, SHADOW_REQ) | SHADOW_ALL);
+			IOSleep(25);
+			wr(decon, DATA_PATH_0, 1u << (4 * win));
+			wr(decon, DATA_PATH_1, boot_data_path_1);
+			wr(decon, GLOBAL_CONTROL, rd(decon, GLOBAL_CONTROL) | GC_RUN);
+			__asm__ volatile ("dsb sy" ::: "memory");
+			wr(decon, SHADOW_REQ, rd(decon, SHADOW_REQ) | SHADOW_ALL);
+			int rec = wait_taken(100);
+			say("exynos_dpu: forced DECON recovery %s (shadow request %x, ctl %x)\n",
+			    rec == 0 ? "succeeded" : "FAILED", rd(decon, SHADOW_REQ), rd(decon, GLOBAL_CONTROL));
+		}
 	}
 	mode = 0;
 	channel_type = boot_type;
 }
 
-/*
- * VGF0 set up to read `phys` (width x height, rowbytes a row) and scale it to the boot window's size; then the window
- * is moved to it.
- */
+/* VGF0 set up to read `phys` (width x height, rowbytes a row) and scale it to the boot window's size; then the window moved */
 static int
 attach_vgf0(uint64_t phys, uint32_t width, uint32_t height, uint32_t rowbytes)
 {
@@ -919,64 +666,141 @@ attach_vgf0(uint64_t phys, uint32_t width, uint32_t height, uint32_t rowbytes)
 	if (boot_type == IDMA_VGF0 || (in_con & IN_CON_ODD) || (dpp_in & 7) != 0 || (rowbytes & 3) || rowbytes / 4 < width ||
 	    width < 16 || height < 16 || pw > 4096 || ph > 4096 || width > 2 * pw || height > 2 * ph ||
 	    ph > 8 * height || pw > 8 * width || phys >> 32 || (phys & 0xff)) {
+		hakios_keep("exynos_dpu: VGF0 reject in=%x dpp=%x %ux%u->%ux%u pa=%#llx", in_con, dpp_in, width, height, pw, ph, phys);
 		say("exynos_dpu: VGF0 cannot take it: in %x, DPP in %x, %ux%u (%u bytes a row) at %#llx to %ux%u\n", in_con,
 		    dpp_in, width, height, rowbytes, phys, pw, ph);
 		return -1;
 	}
 	if (rd(i, IDMA_ENABLE) & OP_BUSY) {
+		hakios_keep("exynos_dpu: VGF0 IDMA busy (%x)", rd(i, IDMA_ENABLE));
 		say("exynos_dpu: VGF0's IDMA is busy: not taken\n");
 		return -1;
 	}
 	dump_channel("before,", IDMA_VGF0);
-	/* IDMA: the boot channel's format and bus settings; this buffer and its sizes */
-	wr(i, IDMA_IN_CON, in_con & IN_CON_KEEP);
-	wr(i, IDMA_OUT_CON, rd(bi, IDMA_OUT_CON));
-	wr(i, IDMA_SRC_SIZE, height << 16 | (rowbytes / 4));
+	if (is_8895) {
+		hakios_keep("exynos_dpu: glb ver=%x chmap=%x qch=%x cgen=%x",
+		    rd(dma, 0x000), rd(dma, 0x004), rd(dma, 0x00c), rd(dma, 0x014));
+		hakios_keep("exynos_dpu: boot(%s) en=%x in=%x out=%x src=%x img=%x bus=%x gate=%x dpp=%x",
+		    type_name[boot_type], rd(bi, IDMA_ENABLE), in_con, rd(bi, IDMA_OUT_CON),
+		    rd(bi, IDMA_SRC_SIZE), rd(bi, IDMA_IMG_SIZE), rd(bi, IDMA_BUS_CON),
+		    rd(bi, IDMA_GATING), dpp_in);
+		hakios_keep("exynos_dpu: VGF0 init en=%x irq=%x in=%x src=%x img=%x err=%x dpp_err=%x",
+		    rd(i, IDMA_ENABLE), rd(i, IDMA_IRQ), rd(i, IDMA_IN_CON), rd(i, IDMA_SRC_SIZE),
+		    rd(i, IDMA_IMG_SIZE), rd(i, IDMA_CFG_ERR), rd(d, DPP_CFG_ERR));
+		/* Enable DPU_DMA global clock gating and ensure VGF0 maps to dedicated CH0 */
+		wr(dma, 0x014, rd(dma, 0x014) | 0x10fffu);
+		wr(dma, 0x004, rd(dma, 0x004) & ~(0x3u << 20));
+		/* SW reset idle VGF0 IDMA + DPP to clear any stale shadow/error state */
+		wr(i, IDMA_ENABLE, rd(i, IDMA_ENABLE) | (1u << 24));
+		wr(d, DPP_ENABLE, rd(d, DPP_ENABLE) | (1u << 24));
+		for (unsigned t = 0; t < 1000 && ((rd(i, IDMA_ENABLE) | rd(d, DPP_ENABLE)) & (1u << 24)); t++) {
+			IOSleep(1);
+		}
+		/* dpp_reg_init() for VGF0 on Exynos 8895 (N950F dpp_reg.c), matching G0's enabled state */
+		wr(i, IDMA_IRQ, (0xfbu << 16) | 1u);
+		wr(d, DPP_IRQ, (0x21u << 16) | 1u);
+		wr(i, 0x034, 0x44444444u);
+		wr(i, 0x038, 0x44444444u);
+		wr(i, 0x05c, 630000u << 1);
+		wr(d, 0xd00, 1u);
+	}
+	/* Exynos 8895 IDMA VGF0 requires even image dimensions (odd width 1125 or height 2313 raises IDMA_CFG_ERR_IMG_HEIGHT_ROTATION = 0x10). */
+	uint32_t iw = is_8895 ? (width & ~1u) : width;
+	uint32_t ih = is_8895 ? (height & ~1u) : height;
+	/* the IDMA: the boot channel's format and bus settings, our buffer and sizes, nothing else of its */
+	wr(i, IDMA_IN_CON, is_8895 ? (in_con & ((0x7fu << 19) | (0x1fu << 11))) : (in_con & IN_CON_KEEP));
+	wr(i, IDMA_OUT_CON, is_8895 ? 0xff000000u : rd(bi, IDMA_OUT_CON));
+	wr(i, IDMA_SRC_SIZE, ih << 16 | (rowbytes / 4));
 	wr(i, IDMA_SRC_OFFSET, 0);
-	wr(i, IDMA_IMG_SIZE, height << 16 | width);
+	wr(i, IDMA_IMG_SIZE, ih << 16 | iw);
 	wr(i, IDMA_BASE_Y, (uint32_t)phys);
-	wr(i, IDMA_BASE_C, (uint32_t)phys);
+	wr(i, IDMA_BASE_C, is_8895 ? 0u : (uint32_t)phys);
 	wr(i, IDMA_DEADLOCK, rd(bi, IDMA_DEADLOCK));
 	wr(i, IDMA_BUS_CON, rd(bi, IDMA_BUS_CON));
-	wr(i, IDMA_GATING, rd(bi, IDMA_GATING));
-	wr(i, IDMA_REQ_DEST, rd(bi, IDMA_REQ_DEST));
-	/* DPP: the boot channel's ARGB input format, the sizes, the scaler */
-	wr(d, DPP_IN_CON, (rd(d, DPP_IN_CON) & ~DPP_IN_KEEP) | (dpp_in & DPP_IN_KEEP));
-	wr(d, DPP_IMG_SIZE, height << 16 | width);
+	wr(i, IDMA_GATING, is_8895 ? 0xffu : rd(bi, IDMA_GATING));
+	if (!is_8895) {
+		wr(i, IDMA_REQ_DEST, rd(bi, IDMA_REQ_DEST));
+	}
+	/* the DPP: ARGB as the boot channel's, the sizes, the scaler */
+	if (is_8895) {
+		wr(d, DPP_IN_CON, 0);
+	} else {
+		wr(d, DPP_IN_CON, (rd(d, DPP_IN_CON) & ~DPP_IN_KEEP) | (dpp_in & DPP_IN_KEEP));
+	}
+	wr(d, DPP_IMG_SIZE, ih << 16 | iw);
 	wr(d, DPP_SCALED_SIZE, ph << 16 | pw);
-	setup_scaler(d, width, height, pw, ph);
-	wr(d, DPP_GATING, rd(bd, DPP_GATING));
-	/* VGF0 is idle, so its registers are taken now rather than at a frame of its own */
+	setup_scaler(d, iw, ih, pw, ph);
+	wr(d, DPP_GATING, is_8895 ? 0x5fu : rd(bd, DPP_GATING));
+	/* VGF0 is idle: its registers taken now, not at a frame of its own */
 	wr(i, IDMA_ENABLE, rd(i, IDMA_ENABLE) | SFR_UPDATE_FORCE);
 	wr(d, DPP_ENABLE, rd(d, DPP_ENABLE) | SFR_UPDATE_FORCE);
+	if (is_8895) {
+		hakios_keep("exynos_dpu: VGF0 force err=%x irq=%x shd(in=%x src=%x img=%x y=%x)",
+		    rd(i, IDMA_CFG_ERR) & 0x7ff, rd(i, IDMA_IRQ), rd(i, 0x808), rd(i, 0x810),
+		    rd(i, 0x818), rd(i, 0x840));
+		wr(i, IDMA_ENABLE, rd(i, IDMA_ENABLE) & ~SFR_UPDATE_FORCE);
+		wr(d, DPP_ENABLE, rd(d, DPP_ENABLE) & ~SFR_UPDATE_FORCE);
+	}
 	dump_channel("set up,", IDMA_VGF0);
 	if (wait_taken(100) != 0) {
 		say("exynos_dpu: a shadow update is still pending (%x): not taken\n", rd(decon, SHADOW_REQ));
 		return -1;
 	}
-	/* move the window to VGF0 */
+	/* the window to VGF0 (Exynos 8895 win 5 is hardwired to channel 5 / G0, so move to dpp_win 0) */
+	uint32_t dpp_win = (is_8895 && win == 5) ? 0 : win;
+	if (dpp_win != win) {
+		static const uint32_t win_offs[] = { 0x00, 0x04, 0x08, 0x0c, 0x10, 0x14, 0x18, 0x1c };
+		for (unsigned k = 0; k < sizeof(win_offs) / sizeof(win_offs[0]); k++) {
+			uint32_t off = win_offs[k];
+			wr(decon, 0x1000 + 0x30 * dpp_win + off, rd(decon, 0x1000 + 0x30 * win + off));
+		}
+		if (rd(decon, 0x101c + 0x30 * dpp_win) == 0) {
+			wr(decon, 0x101c + 0x30 * dpp_win, pw * ph);
+		}
+		say("exynos_dpu: win%u -> win%u pcnt=%u\n", win, dpp_win, rd(decon, 0x101c + 0x30 * dpp_win));
+	}
+	if (is_8895) {
+		wr(i, IDMA_IRQ, (0xfbu << 16) | 1u);
+		wr(d, DPP_IRQ, (0x21u << 16) | 1u);
+	}
 	frames = rd(decon, FRAME_COUNT);
 	mode = 2;
 	channel_type = IDMA_VGF0;
-	wr(decon, DATA_PATH_1, (path1 & ~(7u << (4 * win))) | (uint32_t)CHANNEL_VGF0 << (4 * win));
+	wr(decon, DATA_PATH_1, (path1 & ~(7u << (4 * dpp_win))) | ((uint32_t)CHANNEL_VGF0 << (4 * dpp_win)));
+	if (dpp_win != win) {
+		wr(decon, DATA_PATH_0, (rd(decon, DATA_PATH_0) & ~(1u << (4 * win))) | (1u << (4 * dpp_win)));
+	}
 	__asm__ volatile ("dsb sy" ::: "memory");
 	wr(decon, SHADOW_REQ, rd(decon, SHADOW_REQ) | SHADOW_ALL);
 	if (wait_taken(100) != 0) {
 		hakios_scanout_detach("the DECON did not take the window's new channel in 100 ms");
 		return -1;
 	}
-	/* wait for three refreshes on the new channel, then read VGF0's error state */
+	/* three refreshes on it, then what VGF0 says of them */
 	for (unsigned ms = 0; ms < 100 && rd(decon, FRAME_COUNT) - frames < 3; ms++) {
 		IOSleep(1);
 	}
+	uint32_t refr = rd(decon, FRAME_COUNT) - frames;
+	uint32_t err740 = is_8895 ? rd(i, 0x740) : 0;
 	errors_i = rd(i, IDMA_CFG_ERR) & 0x7ff;
 	errors_d = rd(d, DPP_CFG_ERR) & 0x1f;
 	irq_i = rd(i, IDMA_IRQ) & IDMA_IRQ_ERRORS;
 	irq_d = rd(d, DPP_IRQ) & DPP_IRQ_ERRORS;
 	dump_channel("after the switch,", IDMA_VGF0);
-	say("exynos_dpu: VGF0 after %u refreshes: IDMA configuration errors %x, DPP's %x, IDMA error status %x, DPP's %x\n",
-	    rd(decon, FRAME_COUNT) - frames, errors_i, errors_d, irq_i, irq_d);
-	if (errors_i || errors_d || irq_i || irq_d) {
+	hakios_keep("exynos_dpu: VGF0 win%u %u refr: idma_err=%x err740=%x dpp_err=%x idma_irq=%x dpp_irq=%x (raw=%x/%x)",
+	    dpp_win, refr, errors_i, err740, errors_d, irq_i, irq_d,
+	    rd(i, IDMA_IRQ), rd(d, DPP_IRQ));
+	say("exynos_dpu: VGF0 win%u after %u refreshes: IDMA configuration errors %x (0x740 %x), DPP's %x, IDMA error status %x, DPP's %x\n",
+	    dpp_win, refr, errors_i, err740, errors_d, irq_i, irq_d);
+	if (refr < 3) {
+		hakios_scanout_detach("VGF0 stalled DECON");
+		return -1;
+	}
+	if (is_8895 && (((rd(i, IDMA_IRQ) & (1u << 16)) == 0) || ((rd(d, DPP_IRQ) & (1u << 16)) == 0))) {
+		hakios_scanout_detach("VGF0 did not scan out");
+		return -1;
+	}
+	if ((is_8895 ? (irq_i || irq_d || errors_d) : (errors_i || errors_d || irq_i || irq_d))) {
 		hakios_scanout_detach("VGF0 reports errors");
 		return -1;
 	}
@@ -1025,15 +849,8 @@ hakios_scanout_attach(int want, const uint64_t *phys, unsigned count, uint32_t w
 	}
 	if (want == 2 && attach_vgf0(phys[shown], width, height, rowbytes) == 0) {
 		scan_rowbytes = shown_rowbytes = rowbytes;
+		hakios_keep("exynos_dpu: VGF0 scales %ux%u -> panel; %u buffers", width, height, count);
 		say("exynos_dpu: VGF0 scales %ux%u to the panel; flips between %u buffers\n", width, height, count);
-		if (PE_parse_boot_argn("fb_psr", &psr_ms, sizeof(psr_ms)) && psr_ms >= 50 && psr_ms <= 5000) {
-			psr_last_frame = mach_absolute_time();
-			psr_call = thread_call_allocate(psr_tick, NULL);
-			psr_tick(NULL, NULL);
-			say("exynos_dpu: fb_psr: the panel left to itself after %u ms without a frame\n", psr_ms);
-		} else {
-			psr_ms = 0;
-		}
 		return 0;
 	}
 	say("exynos_dpu: attach: %s not taken: the boot loader's window and buffer stay\n",

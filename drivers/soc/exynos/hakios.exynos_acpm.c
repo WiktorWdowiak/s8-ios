@@ -59,6 +59,9 @@
 #include <sys/systm.h>
 #include <sys/sysctl.h>
 #include "hakios.exynos_cpufreq_ceiling.h"	/* (the M3s' rule above 1794000: cpufreq_big= too) */
+#ifdef EXYNOS_ACPM_NO_BUILD_INFO
+#include "hakios.exynos8895_acpm_dvfs_fw.h"
+#endif
 
 #define MBOX_PA         EXYNOS_APM_MBOX_PA
 #define MBOX_INTGR0     0x08
@@ -210,6 +213,10 @@ acpm_setup(int (*say)(const char *, ...))
 		say("acpm: cannot map the mailbox (%#lx) or the APM's SRAM (%#lx)\n", MBOX_PA, SRAM_PA + SRAM_FIRST);
 		return false;
 	}
+#ifdef EXYNOS_ACPM_NO_BUILD_INFO
+	strlcpy(version, "exynos8895", sizeof(version));
+	strlcpy(built, "n/a", sizeof(built));
+#else
 	if (!printable(INITDATA + ID_BUILD, 25)) {
 		say("acpm: no firmware's table at SRAM +%#x (its version string is not text): not used\n", INITDATA);
 		for (uint32_t o = 0; o < 0x80; o += 0x20) {
@@ -221,6 +228,7 @@ acpm_setup(int (*say)(const char *, ...))
 	}
 	copy_string(INITDATA + ID_BUILD, version, sizeof(version));
 	copy_string(INITDATA + ID_BUILD + 25, built, sizeof(built));
+#endif
 	table = srd(INITDATA + ID_CHANNELS);
 	count = srd(INITDATA + ID_NCHANNELS);
 	ap_max = srd(INITDATA + ID_AP_MAX);
@@ -287,6 +295,34 @@ hakios_acpm_init(int (*say)(const char *, ...))
 	}
 	ready = acpm_ready;
 	lck_mtx_unlock(&acpm_lock);
+#ifdef EXYNOS_ACPM_NO_BUILD_INFO
+	if (ready && channels[HAKIOS_ACPM_CH_ACPM].usable) {
+		static bool dvfs_loaded;
+		if (!dvfs_loaded) {
+			uint32_t plugins = srd(INITDATA + 0x00), nplug = srd(INITDATA + 0x04);
+			dvfs_loaded = true;
+			if (nplug <= 16 && sram_ok(plugins, nplug * 0x2cu)) {
+				for (uint32_t i = 0; i < nplug; i++) {
+					uint32_t at = plugins + i * 0x2cu;
+					uint32_t pid = srd(at + 0x00);
+					uint32_t base = srd(at + 0x04) & ~1u;
+					uint8_t attached = (uint8_t)(srd(at + 0x1c) & 0xff);
+					uint8_t stays = (uint8_t)(srd(at + 0x24) & 0xff);
+					if (attached == 0 && stays == 1 &&
+					    sram_ok(base, sizeof(exynos8895_acpm_dvfs_fw))) {
+						for (size_t w = 0; w < sizeof(exynos8895_acpm_dvfs_fw) / 4; w++) {
+							swr(base + (uint32_t)(w * 4), exynos8895_acpm_dvfs_fw[w]);
+						}
+						__builtin_arm_dsb(0xf);
+						uint32_t cmd[4] = { (1u << 25) | ((pid & 0x7u) << 26), 0, 0, 0 };
+						int err = hakios_acpm_request(HAKIOS_ACPM_CH_ACPM, cmd);
+						printf("acpm: loaded 8895 dvfs fw pid=%u base=%#x err=%d\n", pid, base, err);
+					}
+				}
+			}
+		}
+	}
+#endif
 	return ready;
 }
 
@@ -847,6 +883,7 @@ hakios_exynos_bus_start(void)
  * 1794000 at most here (no governor, so no over-current guard: hakios.exynos_cpufreq_ceiling.h's rule refuses).
  */
 static uint32_t dvfs_acpm_ok, dvfs_lit_khz, dvfs_big_khz;
+static int32_t dvfs_temp_max_c = -1;
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_UINT(_kern_hakios, OID_AUTO, acpm_ready, CTLFLAG_RD | CTLFLAG_LOCKED, &dvfs_acpm_ok, 0,
     "Exynos ACPM ready");
@@ -854,6 +891,78 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, dvfs_lit_khz, CTLFLAG_RD | CTLFLAG_LOCKED, &
     "LITTLE cluster DVFS kHz");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, dvfs_big_khz, CTLFLAG_RD | CTLFLAG_LOCKED, &dvfs_big_khz, 0,
     "BIG cluster DVFS kHz");
+SYSCTL_INT(_kern_hakios, OID_AUTO, temp_max_c, CTLFLAG_RD | CTLFLAG_LOCKED, &dvfs_temp_max_c, 0,
+    "Hottest Exynos 8895 TMU sensor in C (-1 if unavailable)");
+
+#ifdef EXYNOS_TMU_8895_PA
+/*
+ * Exynos 8895 TMU thermal guard (ported from Quantitative101/iOS-Note8-Great):
+ * reads the 6-sensor TMU at 0x10080000 (trims 0x00..0x14, 9-bit codes 0x40..0x48)
+ * once a second and steps ACPM clocks down at >= 75 C / >= 85 C, restoring < 65 C.
+ */
+static uint32_t dvfs_target_lit_khz, dvfs_target_big_khz;
+
+static int
+tmu8895_read_max_c(vm_offset_t tmu)
+{
+	uint32_t w40 = *(volatile uint32_t *)(tmu + 0x40);
+	uint32_t w44 = *(volatile uint32_t *)(tmu + 0x44);
+	uint32_t w48 = *(volatile uint32_t *)(tmu + 0x48);
+	__asm__ volatile ("dmb oshld" ::: "memory");
+	uint32_t code[6] = {
+		w40 & 0x1ffu, (w40 >> 9) & 0x1ffu,
+		w44 & 0x1ffu, (w44 >> 9) & 0x1ffu, (w44 >> 18) & 0x1ffu,
+		w48 & 0x1ffu
+	};
+	int hottest = -1;
+
+	for (unsigned s = 0; s < 6; s++) {
+		uint32_t trim = *(volatile uint32_t *)(tmu + 4u * s);
+		uint32_t t25 = trim & 0x1ffu, t85 = (trim >> 9) & 0x1ffu;
+		if (code[s] == 0 || t25 == 0 || t85 <= t25) {
+			continue;
+		}
+		int t = 25 + ((int)code[s] - (int)t25) * 60 / (int)(t85 - t25);
+		if (t > hottest && t < 150) {
+			hottest = t;
+		}
+	}
+	return hottest;
+}
+
+static void
+tmu8895_guard_thread(void *arg __unused, wait_result_t wr __unused)
+{
+	vm_offset_t tmu = ml_io_map(EXYNOS_TMU_8895_PA, 0x1000);
+	int level = 0;
+
+	if (!tmu) {
+		return;
+	}
+	for (;;) {
+		int t = tmu8895_read_max_c(tmu);
+		if (t >= 0) {
+			dvfs_temp_max_c = t;
+			int want = t >= 85 ? 2 : t >= 75 ? (level > 1 ? 2 : 1) : (t < 65 ? 0 : level);
+			if (want != level) {
+				uint32_t big = want == 0 ? dvfs_target_big_khz :
+				    want == 1 ? (dvfs_target_big_khz < 1469000u ? dvfs_target_big_khz : 1469000u) : 1066000u;
+				uint32_t lit = want == 2 ? 1053000u : dvfs_target_lit_khz;
+				if (big && hakios_acpm_dvfs_set(0x0B040002u, big) == 0) {
+					dvfs_big_khz = big;
+				}
+				if (lit && hakios_acpm_dvfs_set(0x0B040003u, lit) == 0) {
+					dvfs_lit_khz = lit;
+				}
+				printf("dvfs: TMU %d C, level %d -> %d (big %u kHz, lit %u kHz)\n",
+				    t, level, want, big, lit);
+				level = want;
+			}
+		}
+		IOSleep(1000);
+	}
+}
+#endif
 
 void hakios_exynos_dvfs_start(void);
 void
@@ -861,7 +970,8 @@ hakios_exynos_dvfs_start(void)
 {
 	static const struct { const char *arg, *name; uint32_t index; bool is_big; } doms[] = {
 #ifdef EXYNOS_DVFS_CPUCL0_IS_BIG
-		{ "cpufreq_lit", "the A53s (cpucl1)", 3, false }, { "cpufreq_big", "the M2s (cpucl0)", 2, true },
+		{ "cpufreq_lit", "the A53s (cpucl1)", 0x0B040003u, false },
+		{ "cpufreq_big", "the M2s (cpucl0)", 0x0B040002u, true },
 #else
 		{ "cpufreq_lit", "the A55s (cpucl0)", 2, false }, { "cpufreq_big", "the M3s (cpucl1)", 3, true },
 #endif
@@ -869,6 +979,14 @@ hakios_exynos_dvfs_start(void)
 
 	hakios_exynos_bus_start();
 	if (hakios_exynos_cpufreq_gov_start()) {
+#ifdef EXYNOS_TMU_8895_PA
+		if (hakios_acpm_init(printf)) {
+			int em = hakios_acpm_dvfs_set(0x0B040000u, 1794000u);
+			int ei = hakios_acpm_dvfs_set(0x0B040001u, 667000u);
+			int eg = hakios_acpm_dvfs_set(0x0B040004u, 546000u);
+			printf("dvfs: 8895 MIF/INT/G3D: mif=%d int=%d g3d=%d\n", em, ei, eg);
+		}
+#endif
 		return;
 	}
 	for (uint32_t i = 0; i < sizeof(doms) / sizeof(doms[0]); i++) {
@@ -898,4 +1016,21 @@ hakios_exynos_dvfs_start(void)
 		printf("%s", line);
 		loader_log_line(line);
 	}
+#ifdef EXYNOS_TMU_8895_PA
+	if (dvfs_acpm_ok) {
+		int em = hakios_acpm_dvfs_set(0x0B040000u, 1794000u);
+		int ei = hakios_acpm_dvfs_set(0x0B040001u, 667000u);
+		int eg = hakios_acpm_dvfs_set(0x0B040004u, 546000u);
+		printf("dvfs: 8895 MIF/INT/G3D: mif=%d int=%d g3d=%d\n", em, ei, eg);
+	}
+	dvfs_target_lit_khz = dvfs_lit_khz;
+	dvfs_target_big_khz = dvfs_big_khz;
+	if (dvfs_acpm_ok && (dvfs_target_lit_khz || dvfs_target_big_khz)) {
+		thread_t tmu_thread;
+		if (kernel_thread_start(tmu8895_guard_thread, NULL, &tmu_thread) == KERN_SUCCESS) {
+			thread_deallocate(tmu_thread);
+		}
+	}
+#endif
 }
+

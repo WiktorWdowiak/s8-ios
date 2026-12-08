@@ -761,8 +761,8 @@ ufs_write(uint32_t op, uint32_t part, uint64_t offset, const uint8_t *src, uint6
 	}
 	per = ufs_buffer_size / nbs;
 	lck_mtx_lock(&ufs_write_mtx);
-	if (ufs_nufs_on) {
-		/* ufs=3: through this kernel's own driver, into USERDATA's window only; never the loader's way as well */
+	if (ufs_nufs_on || ufs_own) {
+		/* ufs=3 / ufs_native=4: through this kernel's own driver, into USERDATA's window only; never the loader's way as well */
 		error = ufs_nufs_write(part, offset, src, len);
 		lck_mtx_unlock(&ufs_write_mtx);
 		return error;
@@ -858,8 +858,8 @@ ufs_data_flush(void)
 {
 	int error;
 
-	if (ufs_nufs_on) {
-		/* ufs=3: the device's cache, through this kernel's own driver (SYNCHRONIZE CACHE to USERDATA's unit) */
+	if (ufs_nufs_on || ufs_own) {
+		/* ufs=3 / ufs_native=4: the device's cache, through this kernel's own driver (SYNCHRONIZE CACHE to USERDATA's unit) */
 		lck_mtx_lock(&ufs_write_mtx);
 		error = ufshc_sync();
 		lck_mtx_unlock(&ufs_write_mtx);
@@ -2380,6 +2380,45 @@ ufs_own_init(uint32_t mode)
 		    "");
 	}
 
+	/* ufs_write=1 in own mode (ufs_native=4): /dev/ufs_USERDATA_data takes writes through this kernel's own driver */
+	test = 0;
+	if (mode == 4 && PE_parse_boot_argn("ufs_write", &test, sizeof(test)) && test == 1) {
+		if (ufs_nufs_ro) {
+			printf("ufs: own: ufs_write=1 ignored: ufs_native_ro=1 makes the whole run read only\n");
+		} else {
+			uint32_t part = ufs_entry(UFS_DATA_PART);
+			const char *why = NULL;
+
+			if (part == BLOCK_MAX_PARTS) {
+				why = "there is no " UFS_DATA_PART " partition";
+			} else if (ufs_page->part[part].flags & BLOCK_PART_UNIT) {
+				why = "it is a whole logical unit, not the partition";
+			} else if (ufs_page->part[part].unit != 0) {
+				why = "it is not on the first logical unit";
+			} else if (ufs_page->part[part].blocks < UFS_DATA_PART_MIN) {
+				why = "it is smaller than 1 GiB";
+			} else if (ufs_page->part[part].block_size != 4096) {
+				why = "its blocks are not 4096 bytes";
+			} else if (ufshc_open_window(ufs_lun[part], ufs_page->part[part].start_lba,
+			    ufs_page->part[part].blocks) != 0) {
+				why = "the controller's driver would not open the window";
+			}
+			if (why != NULL) {
+				printf("ufs: own: %s: no data volume write will be asked for: %s\n", UFS_DATA_PART, why);
+			} else {
+				ufs_write_part = (int)part;
+				ufs_write_first = 0;
+				ufs_page->write_caps |= BLOCK_CAN_FAST;
+				if (devfs_make_node(makedev(ufs_bmajor, UFS_DATA_MINOR), DEVFS_BLOCK, UID_ROOT,
+				    GID_OPERATOR, 0640, "ufs_%s_data", UFS_DATA_PART) != NULL) {
+					printf("ufs: own: /dev/ufs_%s_data: %llu MB as a block device, for the data "
+					    "volume; writes flushed when the file system asks\n",
+					    UFS_DATA_PART, ufs_data_bytes() >> 20);
+				}
+			}
+		}
+	}
+
 	/* ufs_native_write=NAME: own mode: the one partition that takes writes, through /dev/rufs_NAME (never EFS, BOOT, PARAM ...) */
 	if (PE_parse_boot_arg_str("ufs_native_write", wname, sizeof(wname)) && wname[0] != 0) {
 		uint32_t part = ufs_entry(wname);
@@ -3578,11 +3617,7 @@ hakios_ufs_init(void)
 	 * of it: the loader's offer has to say block 0 and this name, and nothing else is taken.
 	 */
 	check = 0;
-	if (PE_parse_boot_argn("ufs_write", &check, sizeof(check)) && check == 1 && ufs_nufs && ufs_nufs_ro) {
-		nufs_say("ufs: nufs: ufs_write=1 ignored: ufs_native_ro=1 makes the whole run read only\n");
-		check = 0;
-	}
-	if (check == 1) {
+	if (PE_parse_boot_argn("ufs_write", &check, sizeof(check)) && check == 1) {
 		uint32_t offered = ufs_page->write_part_plus_one;
 
 		if (offered == 0 || offered > ufs_parts) {
