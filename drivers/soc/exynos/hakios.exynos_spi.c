@@ -140,6 +140,9 @@ hakios_exynos_spi_power(struct hakios_exynos_spi *bus)
 	if (bus->cmu && bus->qch) {
 		wr(bus->cmu, bus->qch, rd(bus->cmu, bus->qch) | 3);
 	}
+	if (bus->cmu && bus->mux && bus->ipclk_mhz == 26) {
+		wr(bus->cmu, bus->mux, rd(bus->cmu, bus->mux) & ~(1u << 4));
+	}
 	if (bus->cmu && bus->div && bus->div_ratio <= 0xf) {
 		uint64_t deadline = deadline_us(1000);
 

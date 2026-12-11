@@ -15,6 +15,7 @@
  * rate.
  */
 
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
@@ -53,6 +54,17 @@ HakiosBTNodeStart(const uint8_t * hci_address, uint32_t speed)
 			return;
 		}
 		service->setName("bluetooth");
+		{
+			IORegistryEntry * dt_parent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+			if (dt_parent == NULL) {
+				dt_parent = IORegistryEntry::fromPath("/", gIODTPlane);
+			}
+			if (dt_parent != NULL) {
+				service->attachToParent(dt_parent, gIODTPlane);
+				service->setName("bluetooth", gIODTPlane);
+				dt_parent->release();
+			}
+		}
 		node = service;
 		ours = true;
 	}

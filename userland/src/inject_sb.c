@@ -820,6 +820,127 @@ battery_post_notifications(void)
 	});
 }
 
+/*
+ * Control Center's Bluetooth button, from the inside: its own _bluetoothManager never attaches (stays grey, taps not
+ * taken) while BluetoothManager's sharedInstance is ready. Put the shared one there and forward its state, and repost
+ * BluetoothManager's availability/power/state notifications once it becomes available.
+ */
+static IMP original_cc_bt_update, original_cc_bt_toggle;
+
+static void
+cc_bt_update(id self, SEL selector, int state)
+{
+	static int said;
+	Ivar iv = class_getInstanceVariable(object_getClass(self), "_bluetoothManager");
+	id held = iv != NULL ? object_getIvar(self, iv) : nil;
+	Class bm = objc_getClass("BluetoothManager");
+	id shared = bm != Nil ? ((id (*)(Class, SEL))objc_msgSend)(bm, sel_registerName("sharedInstance")) : nil;
+	int real = shared != nil ? (int)((long (*)(id, SEL))objc_msgSend)(shared, sel_registerName("bluetoothState")) : -1;
+
+	if (said++ < 12) {
+		say("hakios: bluetooth: Control Center's Bluetooth button: -_updateWithState:%d; its _bluetoothManager %p, the shared "
+		    "one %p (state %d)\n", state, (void *)held, (void *)shared, real);
+	}
+	if (iv != NULL && shared != nil && held != shared) {
+		object_setIvarWithStrongDefault(self, iv, shared);
+		say("hakios: bluetooth: Control Center's Bluetooth button: its _bluetoothManager was %p: the shared one put there\n",
+		    (void *)held);
+	}
+	if (state == 0 && real > 0) {
+		state = real;
+	}
+	if (real > 0 && class_respondsToSelector(object_getClass(self), sel_registerName("setEnabled:"))) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(self, sel_registerName("setEnabled:"), YES);
+	}
+	((void (*)(id, SEL, int))original_cc_bt_update)(self, selector, state);
+}
+
+static void
+cc_bt_toggle(id self, SEL selector)
+{
+	say("hakios: bluetooth: Control Center's Bluetooth button: -_toggleState (a tap)\n");
+	((void (*)(id, SEL))original_cc_bt_toggle)(self, selector);
+}
+
+static void
+cc_bt_hook(void)
+{
+	static bool done;
+	Class c;
+
+	if (done || (c = objc_getClass("CCUIConnectivityBluetoothViewController")) == Nil) {
+		return;
+	}
+	done = true;
+	Method u = class_getInstanceMethod(c, sel_registerName("_updateWithState:"));
+	Method t = class_getInstanceMethod(c, sel_registerName("_toggleState"));
+
+	if (u != NULL) {
+		original_cc_bt_update = method_getImplementation(u);
+		class_replaceMethod(c, sel_registerName("_updateWithState:"), (IMP)cc_bt_update, method_getTypeEncoding(u));
+	}
+	if (t != NULL) {
+		original_cc_bt_toggle = method_getImplementation(t);
+		class_replaceMethod(c, sel_registerName("_toggleState"), (IMP)cc_bt_toggle, method_getTypeEncoding(t));
+	}
+	say("hakios: bluetooth: Control Center's Bluetooth button hooked (_updateWithState: %s, _toggleState %s)\n",
+	    u ? method_getTypeEncoding(u) : "none", t ? method_getTypeEncoding(t) : "none");
+}
+
+static void
+bt_watch(int round)
+{
+	cc_bt_hook();
+	static char last[160];
+	char line[160];
+	Class bm = objc_getClass("BluetoothManager");
+
+	if (bm == Nil) {
+		dlopen("/System/Library/PrivateFrameworks/BluetoothManager.framework/BluetoothManager", RTLD_NOW);
+		bm = objc_getClass("BluetoothManager");
+	}
+	id m = bm != Nil ? ((id (*)(Class, SEL))objc_msgSend)(bm, sel_registerName("sharedInstance")) : nil;
+
+	if (m == nil) {
+		snprintf(line, sizeof(line), "no BluetoothManager (%s)", bm == Nil ? "no class" : "no shared instance");
+	} else {
+		SEL av = sel_registerName("available"), en = sel_registerName("enabled"), pw = sel_registerName("powered"),
+		    st = sel_registerName("bluetoothState");
+		int a = class_respondsToSelector(object_getClass(m), av) ? ((BOOL (*)(id, SEL))objc_msgSend)(m, av) : -1;
+		int e = class_respondsToSelector(object_getClass(m), en) ? ((BOOL (*)(id, SEL))objc_msgSend)(m, en) : -1;
+		int p = class_respondsToSelector(object_getClass(m), pw) ? ((BOOL (*)(id, SEL))objc_msgSend)(m, pw) : -1;
+		long t = class_respondsToSelector(object_getClass(m), st) ? ((long (*)(id, SEL))objc_msgSend)(m, st) : -1;
+
+		snprintf(line, sizeof(line), "available %d, enabled %d, powered %d, state %ld", a, e, p, t);
+	}
+	if (round == 0 || round % 10 == 0 || strcmp(line, last) != 0) {
+		if (round == 0) {
+			Boolean (*mg_bool)(CFStringRef) = (Boolean (*)(CFStringRef))dlsym(RTLD_DEFAULT, "MGGetBoolAnswer");
+			say("hakios: bluetooth: MGGetBoolAnswer(bluetooth)=%d\n", mg_bool ? (int)mg_bool(CFSTR("bluetooth")) : -1);
+		}
+		say("hakios: bluetooth: BluetoothManager in SpringBoard: %s\n", line);
+		if (m != nil && strncmp(line, "available 1", 11) == 0 && strncmp(last, "available 1", 11) != 0) {
+			Class nc = objc_getClass("NSNotificationCenter");
+			id center = nc != Nil ? ((id (*)(Class, SEL))objc_msgSend)(nc, sel_registerName("defaultCenter")) : nil;
+			SEL post = sel_registerName("postNotificationName:object:");
+
+			if (center != nil) {
+				((void (*)(id, SEL, id, id))objc_msgSend)(center, post, (id)CFSTR("BluetoothAvailabilityChangedNotification"), m);
+				((void (*)(id, SEL, id, id))objc_msgSend)(center, post, (id)CFSTR("BluetoothPowerChangedNotification"), m);
+				((void (*)(id, SEL, id, id))objc_msgSend)(center, post, (id)CFSTR("BluetoothStateChangedNotification"), m);
+				say("hakios: bluetooth: BluetoothManager available now: its availability, power and state notifications posted "
+				    "again for Control Center\n");
+			}
+		}
+		strlcpy(last, line, sizeof(last));
+	}
+	if (round < 400) {
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			bt_watch(round + 1);
+		});
+	}
+}
+
 /* ---- the lock screen's clock without a GPU ------------------------------------------------------- */
 
 #define HAKIOS_GL "/redwood/lib/libhakios.gl.dylib"
@@ -3918,6 +4039,9 @@ hakios_springboard_init(void)
 		    sysctl_int("kern.hakios.battery_soc"), sysctl_int("kern.hakios.battery_present"),
 		    sysctl_int("kern.hakios.battery_charger_present"), sysctl_int("kern.hakios.battery_charging"));
 		battery_post_notifications();
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			bt_watch(0);
+		});
 	});
 	notify_register_dispatch("com.hakios.unlock", &token, dispatch_get_main_queue(), ^(__unused int t) {
 		unlock();

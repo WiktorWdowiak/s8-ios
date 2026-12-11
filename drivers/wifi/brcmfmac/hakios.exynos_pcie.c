@@ -1,4 +1,3 @@
-#define HAKIOS_SOC_FIXED
 /*
  * The Galaxy S9's Wi-Fi, stage 1 (starlte, Exynos 9810): the PCIe root complex of channel 0, a DesignWare core with
  * Samsung's PHY, as far as a link to the Broadcom BCM4361 and that chip's identity read from its configuration space.
@@ -65,34 +64,52 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #include <sys/hakios.exynos_pcie.h>
 #include <sys/hakios.input.h>
 #include <sys/systm.h>
-#include <sys/hakios.exynos_soc.h>
-#include <sys/hakios.log.h>
-#include <sys/hakios.xnu.h>
+
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern vm_offset_t pe_arm_get_soc_base_phys(void);
+extern kern_return_t thread_terminate(thread_t thread);
+extern void loader_log_line(const char *line);
+
+static int say(const char *format, ...) __printflike(1, 2);
+
+static int
+say(const char *format, ...)
+{
+	char line[300];
+	va_list list;
+
+	va_start(list, format);
+	vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	loader_log_line(line);
+	return printf("%s", line);
+}
 
 /* ---- where ---------------------------------------------------------------------------------------------------- */
 
-#define ELBI_PA         EXYNOS_PCIE_ELBI_PA
-#define PHY_PA          EXYNOS_PCIE_PHY_PA
-#define PCS_PA          EXYNOS_PCIE_PCS_PA
-#define SYSREG_PA       EXYNOS_SYSREG_FSYS1_PAGE2_PA    /* the page; channel 0's words are +0x44 and +0x50 */
-#define DBI_PA          EXYNOS_PCIE_DBI_PA
-#define CFG_PA          EXYNOS_PCIE_CFG_PA    /* the first half of "config": type 0 requests (cfg0) */
+#define ELBI_PA         0x116A0000UL
+#define PHY_PA          0x116D0000UL
+#define PCS_PA          0x116C0000UL
+#define SYSREG_PA       0x11411000UL    /* the page; channel 0's words are +0x44 and +0x50 */
+#define DBI_PA          0x11700000UL
+#define CFG_PA          0x127FE000UL    /* the first half of "config": type 0 requests (cfg0) */
 #define CFG_SIZE        0x1000UL
-#define MEM_PA          EXYNOS_PCIE_MEM_PA    /* "ranges": 32-bit memory, bus address = CPU address */
+#define MEM_PA          0x11800000UL    /* "ranges": 32-bit memory, bus address = CPU address */
 #define MEM_SIZE        0x00FF0000UL
-#define PMU_PA          EXYNOS_PMU_PA
-#define CMU_FSYS1_PA    EXYNOS_CMU_FSYS1_PA
-#define CMU_TOP_PA      EXYNOS_CMU_TOP_PAGE2_PA    /* the page of CMU_TOP (0x1A240000) with GATE_CLKCMU_FSYS1_PCIE at +0x74 */
-#define GPIO_PERIC0_PA  EXYNOS_GPIO_PERIC0_PA
-#define GPIO_FSYS1_PA   EXYNOS_GPIO_FSYS1_PA
-#define GPIO_ALIVE_PA   EXYNOS_GPIO_ALIVE_PA
+#define PMU_PA          0x14060000UL
+#define CMU_FSYS1_PA    0x11400000UL
+#define CMU_TOP_PA      0x1A242000UL    /* the page of CMU_TOP (0x1A240000) with GATE_CLKCMU_FSYS1_PCIE at +0x74 */
+#define GPIO_PERIC0_PA  0x10430000UL
+#define GPIO_FSYS1_PA   0x11430000UL
+#define GPIO_ALIVE_PA   0x14050000UL
 
 /* the PMU */
-#define PMU_PCIE_PHY_CONTROL    EXYNOS_PCIE_PMU_PCIE_PHY_CONTROL   /* channel 0; bit 0: 1 = the PHY out of isolation */
-#define PMU_WAKEUP_MASK         EXYNOS_PCIE_PMU_WAKEUP_MASK   /* bit 5: channel 0's wake-up masked (read only here) */
+#define PMU_PCIE_PHY_CONTROL    0x71C   /* channel 0; bit 0: 1 = the PHY out of isolation */
+#define PMU_WAKEUP_MASK         0x610   /* bit 5: channel 0's wake-up masked (read only here) */
 
 /* ELBI (pci-exynos.h) */
 #define ELBI_IRQ_PULSE          0x000   /* the latch: INTA bit 0, INTB 2, INTC 4, INTD 6 (asserts); one clears */
@@ -162,6 +179,13 @@ static const struct { uint16_t off; const char *name; } gates[] = {
 static const struct { uint16_t off; const char *name; } qchs[] = {
 	{ 0x302C, "APB" }, { 0x3030, "DBI" }, { 0x3034, "MSTR" }, { 0x3038, "PCS" }, { 0x303C, "PHY" }, { 0x3000, "SOCPLL" },
 };
+static const struct { uint16_t off; const char *name; } gates_8895[] = {
+	{ 0x2000, "PHY_REFCLK_IN" }, { 0x203C, "DBI_ACLK_0" }, { 0x2044, "PHY_APB" }, { 0x2048, "MSTR_ACLK_0" },
+	{ 0x2050, "SUB_CTRL_APB" }, { 0x2058, "PCS_APB" }, { 0x205C, "SLV_ACLK_0" },
+};
+static const struct { uint16_t off; const char *name; } qchs_8895[] = {
+	{ 0x3024, "APB" }, { 0x3028, "DBI" }, { 0x302C, "MSTR" }, { 0x303C, "PCS" }, { 0x3040, "PHY" }, { 0x3000, "SOCPLL" },
+};
 
 /* GPIO banks (bank_type_6/7: CON 4 bits a pin at +0, DAT 1 bit at +4, PUD 4 bits at +8) */
 #define BANK_GPG0               0x080   /* PERIC0 */
@@ -180,8 +204,10 @@ static const struct { uint16_t off; const char *name; } qchs[] = {
 #define MAX_LINK_SPEED          2       /* the device tree's max-link-speed: Gen2 */
 
 static vm_offset_t elbi, phy, pcs, sysreg, dbi, cfg, pmu, cmu, cmu_top, peric0, fsys1, alive;
+static bool is_8895;
 static bool linked;
-static bool reg_on;            /* WLAN_REG_ON driven high by this run (step 2), until put back */
+static bool reg_on;
+extern void hakios_keep(const char *format, ...) __printflike(1, 2);            /* WLAN_REG_ON driven high by this run (step 2), until put back */
 
 static inline uint32_t
 rd(vm_offset_t base, uint32_t off)
@@ -234,9 +260,9 @@ say_pins(const char *when)
 {
 	say("exynos_pcie: %s: WLAN_REG_ON gpg0-5 CON %x DAT %u; PERST# gpf2-2 CON %x DAT %u; CLKREQ# gpf2-0 CON %x PUD %x; "
 	    "HOST_WAKE gpa0-7 CON %x DAT %u; PCIE_WAKE gpa3-2 CON %x DAT %u\n", when,
-	    pin_con(peric0, BANK_GPG0, PIN_WLAN_EN), pin_dat(peric0, BANK_GPG0, PIN_WLAN_EN),
-	    pin_con(fsys1, BANK_GPF2, PIN_PERST), pin_dat(fsys1, BANK_GPF2, PIN_PERST),
-	    pin_con(fsys1, BANK_GPF2, PIN_CLKREQ), pin_pud(fsys1, BANK_GPF2, PIN_CLKREQ),
+	    pin_con(is_8895 ? fsys1 : peric0, is_8895 ? 0 : BANK_GPG0, is_8895 ? 3 : PIN_WLAN_EN), pin_dat(is_8895 ? fsys1 : peric0, is_8895 ? 0 : BANK_GPG0, is_8895 ? 3 : PIN_WLAN_EN),
+	    pin_con(fsys1, (is_8895 ? 0 : BANK_GPF2), PIN_PERST), pin_dat(fsys1, (is_8895 ? 0 : BANK_GPF2), PIN_PERST),
+	    pin_con(fsys1, (is_8895 ? 0 : BANK_GPF2), PIN_CLKREQ), pin_pud(fsys1, (is_8895 ? 0 : BANK_GPF2), PIN_CLKREQ),
 	    pin_con(alive, BANK_GPA0, PIN_HOST_WAKE), pin_dat(alive, BANK_GPA0, PIN_HOST_WAKE),
 	    pin_con(alive, BANK_GPA3, PIN_PCIE_WAKE), pin_dat(alive, BANK_GPA3, PIN_PCIE_WAKE));
 }
@@ -270,6 +296,11 @@ rx_elecidle_ignore(bool ignore)
 static void
 phy_power_down_clear(void)
 {
+	if (is_8895) {
+		wr(phy, 0x20 * 4, 0xC0);
+		wr(phy, 0xA7 * 4, 0x7E);
+		return;
+	}
 	set_bits(pcs, 0x100, 1u << 6, 0);
 	set_bits(pcs, 0x104, 1u << 7, 0);
 	wr(phy, 0x20 * 4, 0xC0);
@@ -291,6 +322,51 @@ pulse(uint32_t off, unsigned last_us)
 static void
 phy_config(void)
 {
+	if (is_8895) {
+		static const uint32_t cmn_8895[48] = {
+			0x01, 0xE1, 0x05, 0x00, 0x88, 0x88, 0x88, 0x04, 0x31, 0x45, 0x65, 0x24, 0x33, 0x08, 0xA4, 0xFC,
+			0xC6, 0x05, 0xE6, 0x80, 0x00, 0x00, 0x00, 0x00, 0x60, 0x11, 0x00, 0x90, 0x10, 0x04, 0x4E, 0x8E,
+			0xC0, 0xFF, 0x9B, 0x52, 0x22, 0x73, 0x47, 0x8C, 0x40, 0x00, 0x22, 0xFF, 0xFF, 0xFF, 0x00, 0x80,
+		};
+		static const uint32_t trsv_8895[156] = {
+			0x31, 0x40, 0x37, 0x99, 0x85, 0x00, 0xC0, 0xFF, 0xFF, 0x3F, 0x8C, 0xC8, 0x02, 0x01, 0x88, 0x80,
+			0x06, 0x90, 0x68, 0x66, 0x09, 0x31, 0x42, 0x44, 0xC6, 0x18, 0x03, 0x33, 0x58, 0xE7, 0x20, 0x22,
+			0x80, 0x38, 0x05, 0x85, 0x00, 0x00, 0x00, 0x7E, 0x00, 0x00, 0x55, 0x15, 0xAC, 0xAA, 0x3E, 0x00,
+			0x00, 0x00, 0x00, 0x3F, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x05, 0x85, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x81, 0x40, 0x37, 0x99, 0x85, 0x00, 0xC0, 0xFF, 0xFF, 0x3F, 0x8C, 0xC8, 0x02, 0x01, 0x88, 0x80,
+			0x06, 0x90, 0x68, 0x66, 0x09, 0x31, 0x42, 0x44, 0xC6, 0x18, 0x03, 0x33, 0x58, 0xE7, 0x20, 0x22,
+			0x80, 0x38, 0x05, 0x85, 0x00, 0x00, 0x00, 0x7E, 0x00, 0x00, 0x55, 0x15, 0xAC, 0xAA, 0x3E, 0x00,
+			0x00, 0x00, 0x00, 0x3F, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x05, 0x85, 0xFF, 0x00,
+		};
+		wr(sysreg, 0x44, rd(sysreg, 0x44) & ~(1u << 1));
+		wr(sysreg, 0x50, (((rd(sysreg, 0x50) & ~(0xfu << 4)) & ~(0xfu << 2)) | (0x3u << 2)) & ~(1u << 1));
+		wr(elbi, ELBI_MAC_RST, 0);
+		delay(10);
+		wr(elbi, ELBI_PHY_RST, 0);
+		delay(10);
+		wr(elbi, ELBI_PCS_G_RST, 1);
+		delay(10);
+		wr(elbi, ELBI_PCS_G_RST, 0);
+		delay(10);
+		wr(elbi, ELBI_PCS_G_RST, 1);
+		delay(10);
+		for (unsigned i = 0; i < 48; i++) wr(phy, i * 4, cmn_8895[i]);
+		for (unsigned i = 0; i < 156; i++) wr(phy, (0x30 + i) * 4, trsv_8895[i]);
+		wr(phy, 0x5C * 4, 0x14);
+		wr(pcs, 0xF8, 0x70);
+		wr(pcs, 0x100, 0x81);
+		wr(pcs, 0x104, 0x50);
+		wr(pcs, 0x0C, rd(pcs, 0x0C) | (1u << 4));
+		wr(elbi, ELBI_MAC_RST, 1);
+		delay(10);
+		wr(elbi, ELBI_PHY_RST, 1);
+		delay(10);
+		for (unsigned i = 0; i < 48; i++) wr(phy, i * 4, cmn_8895[i]);
+		for (unsigned i = 0; i < 156; i++) wr(phy, (0x30 + i) * 4, trsv_8895[i]);
+		return;
+	}
 	uint32_t v;
 
 	/* SYSREG_FSYS1: the PCS's high speed, and lane 0 */
@@ -393,15 +469,15 @@ map_all(void)
 	elbi = ml_io_map(ELBI_PA, 0x1000);
 	phy = ml_io_map(PHY_PA, 0x1000);
 	pcs = ml_io_map(PCS_PA, 0x1000);
-	sysreg = ml_io_map(SYSREG_PA, 0x1000);
+	sysreg = ml_io_map(is_8895 ? 0x11421000UL : SYSREG_PA, 0x1000);
 	dbi = ml_io_map(DBI_PA, 0x1000);
-	cfg = ml_io_map(CFG_PA, CFG_SIZE);
-	pmu = ml_io_map(PMU_PA, 0x1000);
+	cfg = ml_io_map(is_8895 ? 0x11BFF000UL : CFG_PA, CFG_SIZE);
+	pmu = ml_io_map(is_8895 ? 0x16480000UL : PMU_PA, 0x1000);
 	cmu = ml_io_map(CMU_FSYS1_PA, 0x4000);
-	cmu_top = ml_io_map(CMU_TOP_PA, 0x1000);
+	cmu_top = ml_io_map(is_8895 ? 0x15A82000UL : CMU_TOP_PA, 0x1000);
 	peric0 = ml_io_map(GPIO_PERIC0_PA, 0x1000);
 	fsys1 = ml_io_map(GPIO_FSYS1_PA, 0x1000);
-	alive = ml_io_map(GPIO_ALIVE_PA, 0x1000);
+	alive = ml_io_map(is_8895 ? 0x164B0000UL : GPIO_ALIVE_PA, 0x1000);
 	return elbi && phy && pcs && sysreg && dbi && cfg && pmu && cmu && cmu_top && peric0 && fsys1 && alive;
 }
 
@@ -411,22 +487,28 @@ look_gates(bool ungate)
 {
 	bool open = true;
 
-	say("exynos_pcie: 1: CMU_TOP GATE_CLKCMU_FSYS1_PCIE %08x; CMU_FSYS1 MUX_CLKCMU_FSYS1_PCIE_USER %08x\n",
-	    rd(cmu_top, 0x074), rd(cmu, 0x180));
-	for (unsigned i = 0; i < sizeof(gates) / sizeof(gates[0]); i++) {
-		uint32_t v = rd(cmu, gates[i].off);
+	hakios_keep("exynos_pcie: 1: top=%x user=%x", rd(cmu_top, is_8895 ? 0x078 : 0x074), rd(cmu, is_8895 ? 0x140 : 0x180)); say("exynos_pcie: 1: CMU_TOP GATE_CLKCMU_FSYS1_PCIE %08x; CMU_FSYS1 MUX_CLKCMU_FSYS1_PCIE_USER %08x\n",
+	    rd(cmu_top, is_8895 ? 0x078 : 0x074), rd(cmu, is_8895 ? 0x140 : 0x180));
+	unsigned ng = is_8895 ? (unsigned)(sizeof(gates_8895) / sizeof(gates_8895[0])) : (unsigned)(sizeof(gates) / sizeof(gates[0]));
+	for (unsigned i = 0; i < ng; i++) {
+		uint16_t off = is_8895 ? gates_8895[i].off : gates[i].off;
+		const char *nm = is_8895 ? gates_8895[i].name : gates[i].name;
+		uint32_t v = rd(cmu, off);
 		bool closed = (v & GATE_MANUAL) && !(v & GATE_CG_VAL);
 
-		say("exynos_pcie: 1: gate %s (+%#x) %08x%s\n", gates[i].name, gates[i].off, v, closed ? ": CLOSED" : "");
+		say("exynos_pcie: 1: gate %s (+%#x) %08x%s\n", nm, off, v, closed ? ": CLOSED" : "");
 		if (closed && ungate) {
-			say("exynos_pcie: forcing gate %s open (wifi_pcie_ungate=1)\n", gates[i].name);
-			wr(cmu, gates[i].off, v | GATE_CG_VAL);
-			closed = !(rd(cmu, gates[i].off) & GATE_CG_VAL);
+			say("exynos_pcie: forcing gate %s open (wifi_pcie_ungate=1)\n", nm);
+			wr(cmu, off, v | GATE_CG_VAL);
+			closed = !(rd(cmu, off) & GATE_CG_VAL);
 		}
 		open = open && !closed;
 	}
-	for (unsigned i = 0; i < sizeof(qchs) / sizeof(qchs[0]); i++) {
-		say("exynos_pcie: 1: Q-channel %s (+%#x) %08x\n", qchs[i].name, qchs[i].off, rd(cmu, qchs[i].off));
+	unsigned nq = is_8895 ? (unsigned)(sizeof(qchs_8895) / sizeof(qchs_8895[0])) : (unsigned)(sizeof(qchs) / sizeof(qchs[0]));
+	for (unsigned i = 0; i < nq; i++) {
+		uint16_t off = is_8895 ? qchs_8895[i].off : qchs[i].off;
+		const char *nm = is_8895 ? qchs_8895[i].name : qchs[i].name;
+		say("exynos_pcie: 1: Q-channel %s (+%#x) %08x\n", nm, off, rd(cmu, off));
 	}
 	return open;
 }
@@ -440,13 +522,14 @@ phy_up(void)
 	wr(elbi, ELBI_SOFT_CORE_RESET, 0);
 	delay(20);
 	wr(elbi, ELBI_SOFT_CORE_RESET, 1);
-	pin_out(fsys1, BANK_GPF2, PIN_PERST, 1);
+	pin_out(fsys1, (is_8895 ? 0 : BANK_GPF2), PIN_PERST, 1);
 	delay_for_interval(20, NSEC_PER_MSEC);
 	set_bits(elbi, ELBI_APP_REQ_EXIT_L1_MODE, 0x11, 0x11);
 	wr(elbi, ELBI_LINKDOWN_RST_SEL, 1u << 1);       /* the link-down reset by hand */
 	set_bits(elbi, ELBI_QCH_SEL, 0xfff, 0);
 	phy_config();
 	set_bits(elbi, ELBI_SW_WAKE, 1u << 1, 0);       /* the bus number enabled */
+	hakios_keep("exynos_pcie: 3: PLL=%x DBI=%08x", rd(phy, 0xBC) & 3, dbi_rd(DBI_ID));
 	say("exynos_pcie: 3: PHY PLL %x (bits 1:0 set: locked), the core's own ID %08x, class %08x\n",
 	    rd(phy, 0xBC) & 3, dbi_rd(DBI_ID), dbi_rd(DBI_CLASS));
 }
@@ -509,7 +592,7 @@ train(void)
 		}
 		say("\n");
 	}
-	pin_out(fsys1, BANK_GPF2, PIN_PERST, 0);
+	pin_out(fsys1, (is_8895 ? 0 : BANK_GPF2), PIN_PERST, 0);
 	wr(elbi, ELBI_APP_LTSSM_ENABLE, 0);
 	return false;
 }
@@ -538,14 +621,22 @@ enumerate(void)
 
 	uint32_t id, class, hdr, sub, next = MEM_PA;
 
-	say("exynos_pcie: 5: the iATU: region 1 to type 0 configuration of 1:00.0 at %#lx, region 0 to memory at %#lx\n",
-	    CFG_PA, MEM_PA);
-	atu_outbound(1, ATU_TYPE_CFG0, CFG_PA, CFG_SIZE, 1u << 24);
-	atu_outbound(0, ATU_TYPE_MEM, MEM_PA, MEM_SIZE, MEM_PA);
-	/* the bridge's memory window: 0x11800000 to 0x126FFFFF (1 MB granules inside "ranges") */
-	dbi_wr(DBI_MEM_WINDOW, (0x126Fu << 16) | 0x1180u);
+	if (is_8895) {
+		atu_outbound(0, ATU_TYPE_CFG0, 0x11BFF000UL, 0x800UL, 1u << 24);
+		atu_outbound(1, ATU_TYPE_MEM, 0x11800000UL, 0x300000UL, 0x11800000UL);
+		atu_outbound(2, ATU_TYPE_MEM, 0x11B00000UL, 0x10000UL, 0x11C00000UL);
+		dbi_wr(DBI_MEM_WINDOW, (0x11FFu << 16) | 0x1180u);
+	} else {
+		say("exynos_pcie: 5: the iATU: region 1 to type 0 configuration of 1:00.0 at %#lx, region 0 to memory at %#lx\n",
+		    CFG_PA, MEM_PA);
+		atu_outbound(1, ATU_TYPE_CFG0, CFG_PA, CFG_SIZE, 1u << 24);
+		atu_outbound(0, ATU_TYPE_MEM, MEM_PA, MEM_SIZE, MEM_PA);
+		/* the bridge's memory window: 0x11800000 to 0x126FFFFF (1 MB granules inside "ranges") */
+		dbi_wr(DBI_MEM_WINDOW, (0x126Fu << 16) | 0x1180u);
+	}
 
 	id = cfg_rd(0x00);
+	hakios_keep("exynos_pcie: 5: cfg0=%08x", id);
 	if ((id & 0xffff) == 0xffff || id == 0) {
 		say("exynos_pcie: 5: nothing answers at 1:00.0 (%08x)\n", id);
 		return false;
@@ -603,21 +694,37 @@ enumerate(void)
 		if (!is64) {
 			size &= 0xffffffffu;
 		}
-		next = (uint32_t)((next + size - 1) & ~(size - 1));
-		if (size == 0 || next + size > MEM_PA + MEM_SIZE) {
-			say("exynos_pcie: 5: BAR%u: %s, %#llx bytes: does not fit the window, left unplaced\n", b,
-			    is64 ? "64-bit" : "32-bit", size);
-		} else {
-			cfg_wr(off, next | (was & 0xf));
-			if (is64) {
-				cfg_wr(off + 4, 0);
+		if (is_8895 && (b == 0 || b == 2)) {
+			uint32_t pci_addr = b == 0 ? 0x11C00000u : 0x11800000u;
+			uint64_t cpu_addr = b == 0 ? 0x11B00000ULL : 0x11800000ULL;
+			uint64_t cpu_size = b == 2 && size > 0x300000ULL ? 0x300000ULL : size;
+			for (unsigned r = 0; r < 100; r++) {
+				cfg_wr(off, pci_addr | (was & 0xf));
+				if (is64) cfg_wr(off + 4, 0);
+				if ((cfg_rd(off) & ~0xfu) == pci_addr) break;
 			}
-			say("exynos_pcie: 5: BAR%u: %s%s memory, %#llx bytes (%llu KB), placed at %#x (read back %08x)\n", b,
-			    is64 ? "64-bit" : "32-bit", (was & 8) ? " prefetchable" : "", size, size >> 10, next, cfg_rd(off));
-			bar_address[b] = next;
-			bar_size[b] = size;
+			hakios_keep("exynos_pcie: 5: BAR%u cpu=%#llx pci=%#x rb=%08x sz=%lluK",
+			    b, cpu_addr, pci_addr, cfg_rd(off), cpu_size >> 10);
+			bar_address[b] = cpu_addr;
+			bar_size[b] = cpu_size;
 			placed = true;
-			next += (uint32_t)size;
+		} else {
+			next = (uint32_t)((next + size - 1) & ~(size - 1));
+			if (size == 0 || next + size > MEM_PA + MEM_SIZE) {
+				say("exynos_pcie: 5: BAR%u: %s, %#llx bytes: does not fit the window, left unplaced\n", b,
+				    is64 ? "64-bit" : "32-bit", size);
+			} else {
+				cfg_wr(off, next | (was & 0xf));
+				if (is64) {
+					cfg_wr(off + 4, 0);
+				}
+				say("exynos_pcie: 5: BAR%u: %s%s memory, %#llx bytes (%llu KB), placed at %#x (read back %08x)\n", b,
+				    is64 ? "64-bit" : "32-bit", (was & 8) ? " prefetchable" : "", size, size >> 10, next, cfg_rd(off));
+				bar_address[b] = next;
+				bar_size[b] = size;
+				placed = true;
+				next += (uint32_t)size;
+			}
 		}
 		if (is64) {
 			b++;
@@ -707,11 +814,11 @@ hakios_exynos_pcie_intx(bool on)
  * target abort received, bit 27 one signalled, bit 30 SERR, bit 31 a parity error) and the PCIe device status of both
  * (bits 0-3: correctable, non-fatal, fatal, unsupported request).
  */
-#define SYSMMU_PA       EXYNOS_PCIE_SYSMMU_PA
-#define SYSREG_FSYS1_PA EXYNOS_SYSREG_FSYS1_PA
+#define SYSMMU_PA       0x11420000UL
+#define SYSREG_FSYS1_PA 0x11410000UL
 #define SHARABILITY     0x700
 #define SHARABLE_CH0    (3u << 8)
-#define GATE_SYSMMU     EXYNOS_PCIE_GATE_SYSMMU
+#define GATE_SYSMMU     0x2098
 static const struct { uint16_t gate, qch; const char *name; } dma_path[] = {
 	{ 0x2040, 0x3034, "PCIE_GEN2 MSTR_ACLK" }, { 0x20ac, 0, "XIU_D_FSYS1" }, { GATE_SYSMMU, 0x306c, "SYSMMU_FSYS1" },
 	{ 0x2078, 0x3060, "PPMU_FSYS1" }, { 0x2018, 0x3014, "BTM_FSYS1" }, { 0x202c, 0x3024, "LHS_ACEL_D_FSYS1" },
@@ -747,12 +854,12 @@ dma_path_open(void)
 	PE_parse_boot_argn("wifi_pcie_mmu_probe", &probe, sizeof(probe));
 	mmu_probe = probe != 0;
 	if (fsys1_sysreg == 0) {
-		fsys1_sysreg = ml_io_map(SYSREG_FSYS1_PA, 0x1000);
+		fsys1_sysreg = ml_io_map(is_8895 ? 0x11420000UL : SYSREG_FSYS1_PA, 0x1000);
 	}
 	if (mmu_probe && mmu == 0) {
 		mmu = ml_io_map(SYSMMU_PA, 0x1000);
 	}
-	for (unsigned i = 0; i < sizeof(dma_path) / sizeof(dma_path[0]); i++) {
+	for (unsigned i = 0; !is_8895 && i < sizeof(dma_path) / sizeof(dma_path[0]); i++) {
 		bool closed, force;
 
 		v = rd(cmu, dma_path[i].gate);
@@ -812,7 +919,7 @@ hakios_exynos_pcie_say_dma(const char *when)
 	if (!handed_over) {
 		return;
 	}
-	if (cmu != 0) {
+	if (!is_8895 && cmu != 0) {
 		say_kept("exynos_pcie: %s: SysMMU gate %08x Q-channel %08x\n", when, rd(cmu, GATE_SYSMMU), rd(cmu, 0x306c));
 	}
 	if (mmu_probe && mmu != 0 && mmu_clocked) {
@@ -859,6 +966,12 @@ hand_over(void)
 {
 	say("exynos_pcie: 6: 1:00.0's memory decoding on (command bit 1; bus mastering is the radio driver's to set)\n");
 	cfg_wr(0x04, (cfg_rd(0x04) & 0xffffu) | 0x2u);
+	if (is_8895) {
+		uint32_t was0 = cfg_rd(0x10);
+		for (unsigned r = 0; r < 100 && (cfg_rd(0x10) & ~0xfu) != 0x11C00000u; r++) {
+			cfg_wr(0x10, 0x11C00000u | (was0 & 0xfu));
+		}
+	}
 	dma_path_open();
 	say("exynos_pcie: 6: command/status now %08x; the endpoint handed to the radio's driver (brcmfmac=N)\n", cfg_rd(0x04));
 	handed_over = true;
@@ -881,7 +994,7 @@ wifi_pcie_thread(void *arg, __unused wait_result_t wr_)
 	}
 	say("exynos_pcie: 1: PMU PCIE_PHY_CONTROL %08x (bit 0: out of isolation), WAKEUP_MASK %08x\n",
 	    rd(pmu, PMU_PCIE_PHY_CONTROL), rd(pmu, PMU_WAKEUP_MASK));
-	open = look_gates(steps >= 3 && ungate != 0);
+	open = look_gates(steps >= 3 && ungate != 0); hakios_keep("exynos_pcie: 1: gates_open=%d", open);
 	say_pins("1");
 	if (steps < 2) {
 		goto out;
@@ -889,14 +1002,14 @@ wifi_pcie_thread(void *arg, __unused wait_result_t wr_)
 
 	say("exynos_pcie: 2: PERST# low, CLKREQ# to the controller (function 2, pull-up), WLAN_REG_ON high, %u ms\n",
 	    WIFI_TURNON_MS);
-	pin_out(fsys1, BANK_GPF2, PIN_PERST, 0);
-	set_bits(fsys1, BANK_GPF2 + 8, 0xfu << (4 * PIN_CLKREQ), 0x3u << (4 * PIN_CLKREQ));
-	set_bits(fsys1, BANK_GPF2, 0xfu << (4 * PIN_CLKREQ), 0x2u << (4 * PIN_CLKREQ));
-	pin_out(peric0, BANK_GPG0, PIN_WLAN_EN, 1);
+	pin_out(fsys1, (is_8895 ? 0 : BANK_GPF2), PIN_PERST, 0);
+	set_bits(fsys1, (is_8895 ? 8 : BANK_GPF2 + 8), 0xfu << (4 * PIN_CLKREQ), 0x3u << (4 * PIN_CLKREQ));
+	set_bits(fsys1, (is_8895 ? 0 : BANK_GPF2), 0xfu << (4 * PIN_CLKREQ), 0x2u << (4 * PIN_CLKREQ));
+	pin_out(is_8895 ? fsys1 : peric0, is_8895 ? 0 : BANK_GPG0, is_8895 ? 3 : PIN_WLAN_EN, 1);
 	reg_on = true;
 	delay_for_interval(WIFI_TURNON_MS, NSEC_PER_MSEC);
 	say_pins("2");
-	if (pin_dat(peric0, BANK_GPG0, PIN_WLAN_EN) != 1) {
+	if (pin_dat(is_8895 ? fsys1 : peric0, is_8895 ? 0 : BANK_GPG0, is_8895 ? 3 : PIN_WLAN_EN) != 1) {
 		say("exynos_pcie: 2: WLAN_REG_ON does not read back high: stopping\n");
 		goto out;
 	}
@@ -911,7 +1024,7 @@ wifi_pcie_thread(void *arg, __unused wait_result_t wr_)
 	}
 	say("exynos_pcie: 3: the PHY out of isolation (PMU +0x71C bit 0), out of power-down, the LTSSM's history on\n");
 	set_bits(pmu, PMU_PCIE_PHY_CONTROL, 1, 1);
-	if ((rd(pmu, PMU_PCIE_PHY_CONTROL) & 1) == 0) {
+	hakios_keep("exynos_pcie: 3: pmu_phy=%x", rd(pmu, PMU_PCIE_PHY_CONTROL)); if ((rd(pmu, PMU_PCIE_PHY_CONTROL) & 1) == 0) {
 		say("exynos_pcie: 3: PCIE_PHY_CONTROL does not read back 1 (%08x): stopping\n", rd(pmu, PMU_PCIE_PHY_CONTROL));
 		goto off;
 	}
@@ -930,7 +1043,8 @@ wifi_pcie_thread(void *arg, __unused wait_result_t wr_)
 			break;
 		}
 		if (t >= tries) {
-			say("exynos_pcie: 4: no link in %u tries\n", tries);
+			hakios_keep("exynos_pcie: 4: NO LINK (%x)", rd(elbi, ELBI_RDLH_LINKUP));
+	say("exynos_pcie: 4: no link in %u tries\n", tries);
 			goto off;
 		}
 		say("exynos_pcie: 4: try %u of %u\n", t + 1, tries);
@@ -946,11 +1060,11 @@ wifi_pcie_thread(void *arg, __unused wait_result_t wr_)
 	goto out;
 off:
 	say("exynos_pcie: put back: PERST# low, the LTSSM off, WLAN_REG_ON low\n");
-	pin_out(fsys1, BANK_GPF2, PIN_PERST, 0);
+	pin_out(fsys1, (is_8895 ? 0 : BANK_GPF2), PIN_PERST, 0);
 	if (elbi != 0 && open) {
 		wr(elbi, ELBI_APP_LTSSM_ENABLE, 0);
 	}
-	pin_out(peric0, BANK_GPG0, PIN_WLAN_EN, 0);
+	pin_out(is_8895 ? fsys1 : peric0, is_8895 ? 0 : BANK_GPG0, is_8895 ? 3 : PIN_WLAN_EN, 0);
 	reg_on = false;
 out:
 	thread_terminate(current_thread());
@@ -975,10 +1089,10 @@ hakios_exynos_pcie_quiesce(void)
 		wr(elbi, ELBI_IRQ_EN_PULSE, 0);
 		wr(elbi, ELBI_IRQ_PULSE, rd(elbi, ELBI_IRQ_PULSE));
 	}
-	pin_out(fsys1, BANK_GPF2, PIN_PERST, 0);
-	pin_out(peric0, BANK_GPG0, PIN_WLAN_EN, 0);
+	pin_out(fsys1, (is_8895 ? 0 : BANK_GPF2), PIN_PERST, 0);
+	pin_out(is_8895 ? fsys1 : peric0, is_8895 ? 0 : BANK_GPG0, is_8895 ? 3 : PIN_WLAN_EN, 0);
 	reg_on = false;
-	say("exynos_pcie: at the run's end: PERST# low, WLAN_REG_ON low (reads %u)\n", pin_dat(peric0, BANK_GPG0, PIN_WLAN_EN));
+	loader_log_line("exynos_pcie: at the run's end: PERST# low, WLAN_REG_ON low\n");
 }
 
 void
@@ -990,8 +1104,23 @@ hakios_exynos_pcie_init(void)
 	if (!PE_parse_boot_argn("wifi_pcie", &steps, sizeof(steps)) || steps == 0) {
 		return;
 	}
-	if (pe_arm_get_soc_base_phys() != EXYNOS_SOC_BASE_PA) {
+	if (pe_arm_get_soc_base_phys() != 0x10000000) {
 		return;                 /* not the Exynos 9810 */
+	}
+	{
+		DTEntry node;
+		void const *prop;
+		unsigned int size;
+		if (SecureDTLookupEntry(NULL, "/arm-io", &node) == kSuccess &&
+		    ((SecureDTGetProperty(node, "compatible", &prop, &size) == kSuccess &&
+		      size >= sizeof("samsung,exynos8895-io") &&
+		      strncmp((const char *)prop, "samsung,exynos8895-io", sizeof("samsung,exynos8895-io") - 1) == 0) ||
+		     (SecureDTGetProperty(node, "device_type", &prop, &size) == kSuccess &&
+		      size >= 8 &&
+		      (strncmp((const char *)prop, "dreamlte", 8) == 0 ||
+		       strncmp((const char *)prop, "greatlte", 8) == 0)))) {
+			is_8895 = true;
+		}
 	}
 	if (kernel_thread_start(wifi_pcie_thread, (void *)(uintptr_t)steps, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);

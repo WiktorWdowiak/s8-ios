@@ -212,6 +212,7 @@ DARWIN_JOBS=${JOBS-"
 # their images were being built without it, so Settings had no Bluetooth there. Where the kernel has no chip (QEMU, the
 # Note9) bluetoothd finds no "bluetooth" registry entry with an address, exits, and launchd paces it. BT=0 leaves it out.
 [ "${BT-1}" != 0 ] && BT=1 || BT=
+export BT
 if [ -n "$BT" ]; then
 	DARWIN_JOBS="$DARWIN_JOBS com.apple.bluetoothd com.apple.BlueTool"
 	export BT_HCI_TRANSPORT=${BT_HCI_TRANSPORT-H4:POSIX:com.apple.uart.bluetooth,4000000}
@@ -499,7 +500,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			-o obj/libhakios.sb.dylib src/inject_sb.c
 		# ... the tweak loader of the package manager's prefix (src/inject_tweaks.c): it goes into a
 		# program either as the one library the kernel inserts or opened by a library of ours
-		$DYN -dynamiclib -install_name /redwood/lib/libhakios.tweaks.dylib -framework CoreFoundation -lobjc \
+		$DYN -dynamiclib -install_name /redwood/lib/libhakios.tweaks.dylib -framework CoreFoundation -lMobileGestalt -lobjc \
 			-o obj/libhakios.tweaks.dylib src/inject_tweaks.c
 		# ... and inside an application, to say what killed it (src/inject_app.c)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.app.dylib -lobjc \
@@ -512,7 +513,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			-o obj/libhakios.locationd.dylib src/inject_locationd.c
 		# ... and inside bluetoothd, so that its iAP PTY cannot stop its stack (BT=1, src/inject_bluetoothd.c)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.bluetoothd.dylib \
-			-o obj/libhakios.bluetoothd.dylib src/inject_bluetoothd.c
+			-framework CoreFoundation -lMobileGestalt -o obj/libhakios.bluetoothd.dylib src/inject_bluetoothd.c
 		$DYN -O2 -dynamiclib -install_name /redwood/lib/libhakios.media.dylib -framework CoreFoundation -framework CoreMedia \
 			-framework CoreVideo -framework IOSurface -lobjc \
 			-o obj/libhakios.media.dylib src/inject_media.c src/camera_device.c src/camera_say.c src/camera_isp.c src/mfc_decoder.c
@@ -995,7 +996,7 @@ fi
 # ... and the Galaxy S9's (drivers/wifi/brcmfmac/hakios.brcmfmac.c, brcmfmac=2 and up): the BCM4361's firmware, NVRAM and CLM,
 # pulled from the phone's own Android into ../fw-wifi under the names brcmfmac asks for (brcmfmac4361b2-pcie.bin, .txt,
 # .clm_blob; devices/starlte/WIFI.md says which of the phone's files each is). The vendor's: never in the repository
-for f in ../fw-wifi/brcmfmac4361*-pcie.*; do
+for f in ../fw-wifi/brcmfmac4361*-pcie.* ../fw-wifi/nvram.txt_*; do
 	[ -f "$f" ] || continue
 	mkdir -p root/fw
 	install -m 0644 "$f" root/fw/

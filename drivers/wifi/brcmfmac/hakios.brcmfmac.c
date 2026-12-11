@@ -53,6 +53,8 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
+extern void hakios_keep(const char *format, ...) __printflike(1, 2);
 #include <sys/errno.h>
 #include <sys/hakios.bcm4361_cis.h>
 #include <sys/hakios.exynos_pcie.h>
@@ -61,9 +63,11 @@
 #include <sys/hakios.macaddr.h>
 #include <sys/hakios.sta.h>
 #include <sys/systm.h>
-#include <sys/hakios.xnu.h>
 
+extern void loader_log_line(const char *line);
 extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+extern kern_return_t thread_terminate(thread_t thread);
+extern void thread_set_thread_name(thread_t thread, const char *name);
 extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
 extern void gic_v3_spi_mask(uint32_t intid);
 extern void gic_v3_spi_unmask(uint32_t intid);
@@ -86,9 +90,14 @@ static bool started;                    /* the driver was started (brcmfmac=1 an
 static void
 say_line(const char *line)
 {
+	static uint32_t kept_brcm;
 	lck_mtx_lock(&say_lock);
 	loader_log_line(line);
 	printf("%s", line);
+	if (kept_brcm < 48) {
+		kept_brcm++;
+		hakios_keep("%s", line);
+	}
 	lck_mtx_unlock(&say_lock);
 }
 
@@ -146,7 +155,7 @@ hakios_wifi_dsp_is_up(void)
  * Which module this phone's chip is: brcmfmac's probe reads the CIS the module's maker wrote into the chip's OTP, the way
  * bcmdhd does (wifi/lx/brcmfmac/lx_brcmf.c, lx_brcmf_identify()), and gives it here before it asks for any file. What it
  * says (xnu/files/bsd/sys/hakios.bcm4361_cis.h: Murata or SEMCO, and the NVRAM bcmdhd would take) chooses the NVRAM
- * below, and Bluetooth's patch (hakios_bcm4361_module(), for drivers/bluetooth/bcm4361/hakios.bcm4361_bt.c).
+ * below, and Bluetooth's patch (hakios_bcm4361_module(), for drivers/bluetooth/hakios.bcm4361_bt.c).
  */
 static struct bcm4361_module module;
 static bool module_read;
@@ -514,7 +523,8 @@ lx_os_pci_bar(unsigned bar, unsigned long long *address, unsigned long long *siz
  * object's function, which calls brcmfmac's handlers (the chip's mailbox read and cleared, which ends its INTA) and then
  * lx_os_irq_line_enable(). An INTA asserted again meanwhile is latched again, and fires as soon as the SPI is unmasked.
  */
-#define INTX_INTID      (32u + HAKIOS_EXYNOS_PCIE_INTX_SPI)
+static uint32_t intx_spi = HAKIOS_EXYNOS_PCIE_INTX_SPI;
+#define INTX_INTID      (32u + intx_spi)
 
 static struct {
 	void (*function)(void *);
@@ -581,7 +591,7 @@ lx_os_irq_line_attach(void (*function)(void *), void *argument)
 		thread_set_thread_name(line.thread, "brcmfmac-intx");
 	}
 	say("brcmfmac: 5: THE GIC'S DISTRIBUTOR IS WRITTEN for the chip's interrupt: SPI %u (INTID %u) level-triggered, to "
-	    "this processor; then the root complex's INTA to INTD enabled (ELBI +0x00C)\n", HAKIOS_EXYNOS_PCIE_INTX_SPI, INTX_INTID);
+	    "this processor; then the root complex's INTA to INTD enabled (ELBI +0x00C)\n", intx_spi, INTX_INTID);
 	lck_mtx_lock(&line_lock);
 	line.function = function;
 	line.argument = argument;
@@ -591,7 +601,7 @@ lx_os_irq_line_attach(void (*function)(void *), void *argument)
 		lck_mtx_lock(&line_lock);
 		line.attached = false;
 		lck_mtx_unlock(&line_lock);
-		say("brcmfmac: 5: the GIC refuses SPI %u (%d)\n", HAKIOS_EXYNOS_PCIE_INTX_SPI, kr);
+		say("brcmfmac: 5: the GIC refuses SPI %u (%d)\n", intx_spi, kr);
 		return kr == KERN_NAME_EXISTS ? EBUSY : EINVAL;
 	}
 	gic_v3_spi_mask(INTX_INTID);
@@ -726,6 +736,21 @@ hakios_brcmfmac_start(void)
 	say("brcmfmac: this kernel has the WCN6750's driver, and its object: brcmfmac is not started\n");
 	return;
 #endif
+	{
+		DTEntry node;
+		void const *prop;
+		unsigned int size;
+		if (SecureDTLookupEntry(NULL, "/arm-io", &node) == kSuccess &&
+		    ((SecureDTGetProperty(node, "compatible", &prop, &size) == kSuccess &&
+		      size >= sizeof("samsung,exynos8895-io") &&
+		      strncmp((const char *)prop, "samsung,exynos8895-io", sizeof("samsung,exynos8895-io") - 1) == 0) ||
+		     (SecureDTGetProperty(node, "device_type", &prop, &size) == kSuccess &&
+		      size >= 8 &&
+		      (strncmp((const char *)prop, "dreamlte", 8) == 0 ||
+		       strncmp((const char *)prop, "greatlte", 8) == 0)))) {
+			intx_spi = 345u;
+		}
+	}
 	if (!PE_parse_boot_argn("brcmfmac", &steps, sizeof(steps)) || steps == 0) {
 		say("brcmfmac: the device is handed over but the driver is not started (brcmfmac=N, 1 to 8)\n");
 		return;

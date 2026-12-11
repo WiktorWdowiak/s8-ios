@@ -257,6 +257,13 @@ DENY = ('watchdog', 'CommCenter', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'soft
 
 # ALLOW="word ..." in the environment lets jobs through that DENY would stop: for trying one out
 DENY = tuple(word for word in DENY if word not in os.environ.get('ALLOW', '').split())
+BT_ALLOW = (
+    'com.apple.BTServer.le',
+    'com.apple.BTServer.avrcp',
+    'com.apple.bluetoothuiservice',
+    'com.apple.bluetoothuserd',
+    'com.apple.timesync.audioclocksyncd',
+) if os.environ.get('BT') else ()
 
 args = sys.argv[1:]
 rest = '--rest' in args
@@ -345,7 +352,7 @@ if rest:
         rest_jobs += [(angels, name) for name in sorted(os.listdir(angels))]
     for directory, name in rest_jobs:
         label = name[:-len('.plist')]
-        if not name.endswith('.plist') or label in labels or any(word in label for word in DENY):
+        if not name.endswith('.plist') or label in labels or (label not in BT_ALLOW and any(word in label for word in DENY)):
             continue
         with open(f'{directory}/{name}', 'rb') as f:
             job = plistlib.load(f)

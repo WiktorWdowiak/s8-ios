@@ -424,8 +424,20 @@ step_power(void)
 	}
 	absolutetime_to_nanoseconds(mach_absolute_time() - start, &now);
 	if (!(raw & BOOT_DONE)) {
-		say("cs47l93: BOOT_DONE not seen in 100 ms (IRQ1_RAW_STATUS_1 %04x)\n", raw);
-		return false;
+		say("cs47l93: BOOT_DONE not seen after hardware reset (IRQ1_RAW_STATUS_1 %04x); trying software reset\n", raw);
+		(void)reg_write(SOFTWARE_RESET, 0x0000);
+		delay(2000);
+		for (int i = 0; i < 20; i++) {
+			if (reg_read(IRQ1_RAW_STATUS_1, &raw) == 0 && (raw & BOOT_DONE)) {
+				break;
+			}
+			delay(5000);
+		}
+		absolutetime_to_nanoseconds(mach_absolute_time() - start, &now);
+		if (!(raw & BOOT_DONE)) {
+			say("cs47l93: BOOT_DONE not seen in 100 ms (IRQ1_RAW_STATUS_1 %04x)\n", raw);
+			return false;
+		}
 	}
 	(void)reg_write(IRQ1_STATUS_1, BOOT_DONE);      /* BOOT_DONE is unmasked after a reset: acknowledged */
 	say("cs47l93: booted (IRQ1_RAW_STATUS_1 %04x) within %llu us\n", raw, now / 1000);
@@ -857,6 +869,13 @@ hp_thread(__unused void *arg, __unused wait_result_t result)
 		delay_for_interval(100, NSEC_PER_MSEC);
 		if (!powered || busy || reg_read(IRQ1_RAW_STATUS_7, &raw) != 0) {
 			continue;               /* (the console re-making the codec: not now) */
+		}
+		{
+			static uint16_t last_raw = 0xFFFF;
+			if (raw != last_raw) {
+				say("cs47l93: jack IRQ1_RAW_STATUS_7=%04x (clamp=%u jd1=%u)\n", raw, !!(raw & CLAMP_RISE), raw & 1);
+				last_raw = raw;
+			}
 		}
 		in = !(raw & CLAMP_RISE);
 		same = in == seen ? same + 1 : 0;

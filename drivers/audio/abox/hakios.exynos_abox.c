@@ -1398,7 +1398,7 @@ stream_run(uint64_t tone_until_us, uint64_t until_us)
 		} else {
 			if (was_ring_quiet) {
 				was_ring_quiet = false;
-				next_fill = hw / PERIOD_BYTES;
+				next_fill = (hw / PERIOD_BYTES + 1) % PERIODS;
 			}
 			while (next_fill != hw / PERIOD_BYTES) {
 				bool had_audio = (step < 8) || (sink_head != sink_tail) || amp_running != NULL || hp_on;
@@ -1669,7 +1669,10 @@ rec_levels(uint32_t frames)
 static bool
 uaif0_prepare(void)
 {
-	if (!cmu_ratio("DIV_CLK_AUD_UAIF0", is_8895 ? 0x1828u : CMU_DIV_UAIF0, 0x1FF, AUD_DIV_UAIF1) ||
+	if (uaif0_on || hp_on) {
+		return true;
+	}
+	if (!cmu_ratio("DIV_CLK_AUD_UAIF0", is_8895 ? 0x1828u : CMU_DIV_UAIF0, cmu_div_uaif_mask, aud_div_uaif) ||
 	    !cmu_ratio("MUX_CLK_AUD_UAIF0", CMU_MUX_UAIF0, 0x1, 0)) {
 		return false;
 	}
@@ -1686,7 +1689,7 @@ uaif0_prepare(void)
 		(void)poke_bits(&pmu, "PAD_RETENTION_ABOX_OPTION", PMU_PAD_RETENTION_ABOX, PMU_PAD_RELEASE, PMU_PAD_RELEASE);
 		(void)poke_bits(&pmu, "GPIO_MODE_ABOX_SYS_PWR_REG", PMU_GPIO_MODE_ABOX, 1, 1);
 	}
-	(void)poke(&abox, "UAIF0_CTRL1", ABOX_UAIF_CTRL1(0), uaif1_ctrl1());
+	(void)poke(&abox, "UAIF0_CTRL1", ABOX_UAIF_CTRL1(0), uaif1_ctrl1() & ~UAIF_BCLK_POLARITY);
 	(void)poke_bits(&abox, "UAIF0_CTRL0 (master, DATA_MODE 1, IRQ_MODE 0)", ABOX_UAIF_CTRL0(0),
 	    UAIF_MODE_MASTER | UAIF_DATA_MODE | UAIF_IRQ_MODE, UAIF_MODE_MASTER | UAIF_DATA_MODE);
 	(void)poke_bits(&abox, "SYSPOWER_CTRL (DRAM on)", ABOX_SYSPOWER_CTRL, 1, 1);
@@ -1762,9 +1765,9 @@ rec_stop(void)
 	}
 	if (wdma_on) {
 		(void)poke_bits(&abox, "WDMA1_CTRL0 (ENABLE off)", W1(RDMA_CTRL0), RDMA_ENABLE, 0);
-		stopped = wait_bits(&abox, W1(RDMA_STATUS), RDMA_PROGRESS, 0, DMA_STOP_US, &took);
+		stopped = wait_bits(&abox, W1(rdma_status_off), RDMA_PROGRESS, 0, DMA_STOP_US, &took);
 		say("abox: rec: WDMA1 %s after %llu us (STATUS %#x)\n", stopped ? "stopped" : "has NOT said it stopped", took,
-		    rd(&abox, W1(RDMA_STATUS)));
+		    rd(&abox, W1(rdma_status_off)));
 		wdma_on = !stopped;
 	}
 	if (!hp_on) {
@@ -1786,9 +1789,9 @@ step_rec(void)
 	wdma_on = true;
 	(void)poke_bits(&abox, "UAIF0_CTRL0 (MIC_ENABLE)", ABOX_UAIF_CTRL0(0), UAIF_MIC_ENABLE, UAIF_MIC_ENABLE);
 	uaif0_on = true;
-	if (!wait_bits(&abox, W1(RDMA_STATUS), RDMA_PROGRESS, RDMA_PROGRESS, 2000, &took)) {
+	if (!wait_bits(&abox, W1(rdma_status_off), RDMA_PROGRESS, RDMA_PROGRESS, 2000, &took)) {
 		say("abox: rec: WDMA1 has not started after %llu us (STATUS %#x, CTRL0 %#x, UAIF0 STATUS %#x)\n", took,
-		    rd(&abox, W1(RDMA_STATUS)), rd(&abox, W1(RDMA_CTRL0)), rd(&abox, ABOX_UAIF_STATUS(0)));
+		    rd(&abox, W1(rdma_status_off)), rd(&abox, W1(RDMA_CTRL0)), rd(&abox, ABOX_UAIF_STATUS(0)));
 	}
 	start = now_us();
 	until = start + (uint64_t)rec_secs * 1000000 + 200000;
@@ -1797,7 +1800,7 @@ step_rec(void)
 	while (got < want && now_us() < until) {
 		uint32_t pos;
 
-		s = rd(&abox, W1(RDMA_STATUS));
+		s = rd(&abox, W1(rdma_status_off));
 		pos = (RDMA_RBUF_OFFSET(s) + RDMA_RBUF_CNT(s)) & ~3u;
 		if (pos >= REC_RING_BYTES) {
 			say("abox: rec: WDMA1's position %#x is outside the ring (STATUS %#x): stopping\n", pos, s);
@@ -1904,9 +1907,9 @@ live_start(void)
 	wdma_on = true;
 	(void)poke_bits(&abox, "UAIF0_CTRL0 (MIC_ENABLE)", ABOX_UAIF_CTRL0(0), UAIF_MIC_ENABLE, UAIF_MIC_ENABLE);
 	uaif0_on = true;
-	if (!wait_bits(&abox, W1(RDMA_STATUS), RDMA_PROGRESS, RDMA_PROGRESS, 2000, &took)) {
+	if (!wait_bits(&abox, W1(rdma_status_off), RDMA_PROGRESS, RDMA_PROGRESS, 2000, &took)) {
 		say("abox: mic: WDMA1 has not started after %llu us (STATUS %#x, CTRL0 %#x, UAIF0 STATUS %#x): no microphone until iOS "
-		    "opens it again\n", took, rd(&abox, W1(RDMA_STATUS)), rd(&abox, W1(RDMA_CTRL0)), rd(&abox, ABOX_UAIF_STATUS(0)));
+		    "opens it again\n", took, rd(&abox, W1(rdma_status_off)), rd(&abox, W1(RDMA_CTRL0)), rd(&abox, ABOX_UAIF_STATUS(0)));
 		rec_stop();
 		return false;
 	}
@@ -1944,7 +1947,7 @@ live_stop(const char *why)
 static void
 live_follow(void)
 {
-	uint32_t status = rd(&abox, W1(RDMA_STATUS)), pos = (RDMA_RBUF_OFFSET(status) + RDMA_RBUF_CNT(status)) & ~3u;
+	uint32_t status = rd(&abox, W1(rdma_status_off)), pos = (RDMA_RBUF_OFFSET(status) + RDMA_RBUF_CNT(status)) & ~3u;
 
 	if (pos >= REC_RING_BYTES) {
 		say("abox: mic: WDMA1's position %#x is outside the ring (STATUS %#x): stopping\n", pos, status);
@@ -2044,21 +2047,33 @@ follow_headphones(void)
 	if (hp_want) {
 		say("abox: headphones: iOS's sound to UAIF0 (the codec's AIF1) instead of the amplifiers\n");
 		amps_stop();
+		if (is_8895) {
+			(void)poke_bits(&abox, "UAIF4_CTRL0 (SPK_ENABLE off for headphones)", ABOX_UAIF_CTRL0(uaif_idx),
+			    UAIF_SPK_ENABLE, 0);
+		}
 		if (!uaif0_prepare()) {
 			say("abox: headphones: UAIF0 could not be set up: the sound stays with the speakers\n");
+			if (is_8895) {
+				(void)poke_bits(&abox, "UAIF4_CTRL0 (SPK_ENABLE restored)", ABOX_UAIF_CTRL0(uaif_idx),
+				    UAIF_SPK_ENABLE, UAIF_SPK_ENABLE);
+			}
 			hp_want = 0;
 			return;
 		}
 		route = rd(&abox, ABOX_ROUTE_CTRL0);
 		hp_route_was = route & 0xFu;
 		(void)poke_bits(&abox, "ROUTE_CTRL0 (UAIF0 SPK from UAIF1's SIF)", ABOX_ROUTE_CTRL0, 0xFu,
-		    (route >> ROUTE_UAIF1_SHIFT) & 0xFu);
+		    (route >> route_uaif_shift) & 0xFu);
 		(void)poke_bits(&abox, "UAIF0_CTRL0 (SPK_ENABLE)", ABOX_UAIF_CTRL0(0), UAIF_SPK_ENABLE, UAIF_SPK_ENABLE);
 		hp_on = true;
 	} else {
 		(void)poke_bits(&abox, "UAIF0_CTRL0 (SPK_ENABLE off)", ABOX_UAIF_CTRL0(0), UAIF_SPK_ENABLE, 0);
 		spin_us(FIFO_FLUSH_US);
 		(void)poke_bits(&abox, "ROUTE_CTRL0 (UAIF0 SPK as it was)", ABOX_ROUTE_CTRL0, 0xFu, hp_route_was);
+		if (is_8895) {
+			(void)poke_bits(&abox, "UAIF4_CTRL0 (SPK_ENABLE on again)", ABOX_UAIF_CTRL0(uaif_idx),
+			    UAIF_SPK_ENABLE, UAIF_SPK_ENABLE);
+		}
 		hp_on = false;
 		if (!live) {
 			uaif0_release();

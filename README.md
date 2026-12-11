@@ -1,6 +1,6 @@
 # S8-iOS (`dreamlte` / SM-G950F)
 
-iOS 16.5 port for the **Samsung Galaxy S8 (`SM-G950F` / `dreamlte`, Exynos 8895, Mali-G71 MP20)**, based on [Scion-Project/scion-kernel](https://github.com/Scion-Project/scion-kernel) (`main`) and referencing [Floppikrob/ios-galaxy-s8](https://github.com/Floppikrob/ios-galaxy-s8), [Scion-Project/scion-starlte](https://github.com/Scion-Project/scion-starlte), and [danstronics/ios-s9plus-exynos](https://github.com/danstronics/ios-s9plus-exynos).
+iOS 16 port for the **Samsung Galaxy S8 (`SM-G950F` / `dreamlte`, Exynos 8895, Mali-G71 MP20)**, based on [Scion-Project/scion-kernel](https://github.com/Scion-Project/scion-kernel) (`main`) and referencing [Floppikrob/ios-galaxy-s8](https://github.com/Floppikrob/ios-galaxy-s8), [Scion-Project/scion-starlte](https://github.com/Scion-Project/scion-starlte), and [danstronics/ios-s9plus-exynos](https://github.com/danstronics/ios-s9plus-exynos).
 
 - **Tracker:** [hackios.appaiproxy.com/device/s8](https://hackios.appaiproxy.com/device/s8)
 - **Session notes:** [HANDOFF.md](HANDOFF.md)
@@ -9,14 +9,17 @@ iOS 16.5 port for the **Samsung Galaxy S8 (`SM-G950F` / `dreamlte`, Exynos 8895,
 
 | Area | State | Details |
 |---|---|---|
-| **Boot to Home Screen** | **Works (16.5) / In progress (16.7.16)** | iOS `16.5` (`20F66`) reaches SpringBoard Home Screen on CPU rendering; `16.7.16` (`20H392`) with `mali=9` reaches the Apple logo and stalls/resprings in userland services |
+| **Boot to Home Screen** | **Works** | Boots to Lock/Home Screen with GPU acceleration (`mali=9 gpu=1`), persistent `/private/var` (`var_hfs=ufs_USERDATA_data`), and passcode support |
 | **CPU / SMP** | **Works** | All 8 cores online (`hw.ncpu = 8`, `hw.activecpu = 8` via `< 4 GB` PSCI trampoline); `exynos_acpm` / `cpufreq` / `tmu` adapted for Exynos 8895 |
 | **Memory** | **Works** | 2 GiB high-bank RAM (`0x80000000` at `0x880000000`, `dram-size = 0x80000000`) |
-| **Storage** | **Works** | Native UFS (`ufs_SYSTEM` APFS root) + `ramfs` `/private/var` |
+| **Storage** | **Works** | Native UFS (`ufs_SYSTEM` APFS root + `ufs_USERDATA_data` persistent HFS+ `/private/var`) |
 | **Display** | **Works** | `1440×2960` (`1125×2313` @3x) via `exynos_dpu` + `s6e3ha8` (`fb_flip=1` 3-buffer page flip, `panel=1`) |
 | **Touch + Buttons** | **Works** | `s6sy761` touchscreen (`hsi2c_23` / `USI09`) and `exynos_keys` (Power, Volume Up/Down, Bixby) |
-| **GPU (Mali-G71 MP20)** | **In progress** | `mali=9` powers all 20 cores, passes GPU test jobs, and `backboardd` initializes `hakios-gl` (Mesa `25.0.7` Panfrost `libOSMesa.8.dylib`); `20H392` Home Screen bring-up pending |
-| **Wi-Fi / BT / Audio** | Not started | `bcm4361` Wi-Fi/BT and `abox` / `cs47l93` audio pending |
+| **GPU (Mali-G71 MP20)** | **Works** | `mali=9` + Mesa `25.0.7` Panfrost (`libOSMesa.8.dylib`) with `eagl.c` planar packing and constbuf clamp |
+| **Power / Battery** | **Works** | `max77705` fuel gauge & charger (`max77705=1`) |
+| **Audio** | **Partial** | Speaker (`ABOX` + `MAX98506`) works; 3.5mm headphones (`CS47L93` + `UAIF0`) play audio with some UI/end-of-playback crackling; mic (`WDMA1`) records static |
+| **Haptics** | **In progress** | `PWM1` + `max77865` hardware verified (boot pulse vibrates), but iOS `Actuator` does not trigger haptics yet |
+| **Wi-Fi / Bluetooth** | **In progress** | Exynos 8895 `exynos_pcie` / `brcmfmac` / `bcm4361_bt` ported and S8 firmware packed in `root.apfs`; `wifi_pcie=1 bt=7` flashed, awaiting test |
 
 ---
 

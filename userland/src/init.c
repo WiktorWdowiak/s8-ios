@@ -275,7 +275,7 @@ system_root(const char *dev)
 	printf("\n-- the system image on /dev/%s as the root --\n", dev);
 	strcpy(devpath, join("/dev/", dev, ""));
 	mkdir("/flash", 0755);
-	for (int i = 0; i < 100 && stat(devpath, &st) != 0; i++) {
+	for (int i = 0; i < 400 && stat(devpath, &st) != 0; i++) {
 		usleep(50000);
 	}
 	ok = mount("apfs", "/flash", MNT_RDONLY, devpath) == 0;
@@ -1155,11 +1155,23 @@ mount_writable(void)
 		ok = fd >= 0 && chown(markers[i], 272, 272) == 0;
 		close(fd);
 	}
-	if (ok && stat("/dev/hakios-haptic", &st) == 0 && stat("/private/var/db/.hakios-haptic-mg", &st) != 0) {
-		unlink("/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist");
-		fd = open("/private/var/db/.hakios-haptic-mg", O_WRONLY | O_CREAT, 0644);
-		if (fd >= 0) {
-			close(fd);
+	{
+		const char *mh = boot_arg("max77705_haptic");
+
+		if (ok && ((mh && strcmp(mh, "1") == 0) || stat("/dev/hakios-haptic", &st) == 0) &&
+		    stat("/private/var/db/.hakios-d22-mg", &st) != 0) {
+			unlink("/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist");
+			fd = open("/private/var/db/.hakios-d22-mg", O_WRONLY | O_CREAT, 0644);
+			if (fd >= 0) {
+				close(fd);
+			}
+		}
+		if (ok && boot_arg("bt") != NULL && stat("/private/var/db/.hakios-bt-mg", &st) != 0) {
+			unlink("/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist");
+			fd = open("/private/var/db/.hakios-bt-mg", O_WRONLY | O_CREAT, 0644);
+			if (fd >= 0) {
+				close(fd);
+			}
 		}
 	}
 	gettimeofday(&t1, NULL);

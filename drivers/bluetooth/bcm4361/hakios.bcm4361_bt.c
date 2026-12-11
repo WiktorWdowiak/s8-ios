@@ -1,13 +1,15 @@
-#define HAKIOS_SOC_FIXED
 /*
- * Bluetooth for the BCM4361 on the Galaxy S9 (starlte, Exynos 9810): the chip on UART_BT, brought up only when the
- * boot-arg bt=N is given (1 to 7, each step adding to the last; nothing is touched without it). The chip is patched,
- * raised to 4 Mbaud with flow control, and kept powered for the USB console ("bt", "bt scan") and for user space as
- * /dev/cu.bluetooth and com.apple.uart.bluetooth, with a "bluetooth" registry entry (hakios.bt_node.cpp). There is no
- * host stack in the kernel. The POCO's bt=N is drivers/bluetooth/hakios.bt.c, which is not in this kernel. Not in QEMU,
- * which has no such UART or expander: bt=N must not be given there.
+ * The Galaxy S9's Bluetooth (starlte, Exynos 9810): the Bluetooth half of the Broadcom BCM4361 on its UART. The chip is
+ * powered, answers HCI, takes Broadcom's patch (the .hcd file of the user's own phone), is raised to 4 Mbaud with flow
+ * control, and then stays up for the USB console ("bt", "bt scan": an inquiry and an LE scan) and for user space, as
+ * /dev/cu.bluetooth (a tty carrying H4, what iOS's bluetoothd opens on an iPhone whose controller is on a UART) and a
+ * "bluetooth" registry entry with the chip's address (hakios.bt_node.cpp). No host stack in the kernel. Only with boot-arg
+ * bt=N on this phone (the SoC's registers at 0x10000000); nothing is touched without it. The POCO's bt=N is
+ * drivers/bluetooth/hakios.bt.c, which is not in the S9's kernel. Seen working on phone 2, 3 November 2026: every step
+ * below, the SEMCO module's patch (BCM4347B2 ROM, "BCM4361B2 Crown E32A ANT1 [Version: 0110.0232]" after it), 4 Mbaud,
+ * and a scan that heard the LE devices around.
  *
- * Hardware, from Samsung's device tree for the S9 (exynos9810-starlte_eur_open_26.dts) and its drivers:
+ * What is where (Samsung's device tree for the S9, exynos9810-starlte_eur_open_26.dts of its kernel, and its drivers):
  *   UART_BT      0x10840000  uart@10840000 (dts 9480-9495): Samsung's "uart1", /dev/ttySAC1 to Android
  *                            (init.samsungexynos9810.rc:637), the port bcm43xx.c's low-power code names (BT_UPORT 1,
  *                            bcm43xx.c:46). Not a USI block: its clocks are PERIC1's UART_BT (below), but the serial
@@ -28,8 +30,8 @@
  *                            are the PMIC's SPEEDY bus: nothing here writes their bits
  *   BT_EN        pin 7 (port 0, bit 7) of the PCAL6524 GPIO expander at 0x22 on hsi2c@10930000 (the bluetooth node's first
  *                            gpio, <76 7 0>, dts 13866-13872; pcal6524@22, dts 6767-6786; bcm43xx.c:272 takes it as bt_en).
- *                            This is BT_REG_ON. It is not shared with Wi-Fi: WLAN_REG_ON is gpg0-5 of the SoC (bcmdhd's
- *                            dhd_custom_exynos.c:222-236, "cfg_wlanen", dts 2670), driven by drivers/wifi/brcmfmac/hakios.exynos_pcie.c
+ *                            This is BT_REG_ON. It is NOT shared with Wi-Fi: WLAN_REG_ON is gpg0-5 of the SoC (bcmdhd's
+ *                            dhd_custom_exynos.c:222-236, "cfg_wlanen", dts 2670), driven by drivers/wifi/hakios.exynos_pcie.c
  *                            (wifi_pcie=2); the BCM4361 has the two lines apart, and bcmdhd's one BT/WLAN REG_ON workaround,
  *                            si_pmu_wlan_bt_reg_on_war() (hndpmu.c:680-710), is for the 4389 alone (PMU rev 40)
  *   the expander's registers  INPUT 0x00, DAT_OUT 0x04, CONFIG 0x0C (+ port; a CONFIG bit 1 is an input), one byte each
@@ -63,14 +65,14 @@
  *                            is written 1 then 0, USI_OPTION 2 (CLKREQ on), all interrupts masked and cleared
  *                            (samsung.c:1555-1571, 1730-1737). The divisor: hakios.bcm_hci.h, as samsung.c works it out.
  *
- * The HCI sequence follows Linux's Broadcom drivers (btbcm.c, hci_bcm.c, bcm43xx.c of the S9's kernel). The chip starts
- * at 115200 baud, 8N1, with RTS/CTS (hci_bcm.c:817 init_speed; samsung.c:1268-1274). HCI_Reset (0x0C03, btbcm.c:173),
- * then Read Local Version (0x1001). The patch: Download Minidriver (0xFC2E), 50 ms, the .hcd's records sent one by one as
- * commands, each answered before the next, then 250 ms after the last, Launch_RAM (btbcm.c:106-167); then HCI_Reset and
- * Read Local Version again. Then (bt=7) the rate: hci_bcm.c's bcm_set_baudrate() sends 0xFC45 (the UART clock at 48 MHz)
- * above 3 Mbaud. This module's BCM4347B2 refuses that (status 01, unknown command) and does not need it, so the code
- * sends 0xFC18 with 4000000, answered at the old rate, then sets the UART to 4 Mbaud (UBRDIV 2, UFRACVAL 2 from 200 MHz:
- * exact). BT_EN high and 100 ms before the first byte (bcm43xx.c:96-99); low to power it off (112).
+ * What the chip is told, as Linux's Broadcom drivers tell it (btbcm.c, hci_bcm.c of the S9's kernel): it starts at 115200
+ * baud, 8N1, with RTS/CTS (hci_bcm.c:817 init_speed; samsung.c:1268-1274); HCI_Reset (0x0C03, btbcm.c:173) and Read Local
+ * Version (0x1001, 209); the patch: Download Minidriver (0xFC2E), 50 ms, the .hcd's records sent one by one as commands,
+ * each answered before the next, then 250 ms after the last, Launch_RAM (btbcm.c:106-167); then HCI_Reset and Read Local
+ * Version again; the patch goes at 115200 (108 KB, about ten seconds). Then (bt=7) the rate: hci_bcm.c's bcm_set_baudrate()
+ * sends 0xFC45 (the UART clock at 48 MHz) above 3 Mbaud, which this module's BCM4347B2 refuses (status 01, unknown
+ * command) and does not need: 0xFC18 with 4000000, answered at the old rate, then the UART to 4 Mbaud (UBRDIV 2,
+ * UFRACVAL 2 from 200 MHz: exact). BT_EN high and 100 ms before the first byte (bcm43xx.c:96-99); low to power it off (112).
  *
  *   bt=1   a look, reading only: UART_BT's clocks and pins, BT_WAKE, BT_HOST_WAKE, the expander's reset pin and bus as
  *          found; UART_BT's registers if its clocks are open (a block whose clock is off can stop the bus)
@@ -93,32 +95,25 @@
  *          tty.bluetooth; bt_tty=0 leaves them out), the kernel control com.apple.uart.bluetooth (the UART as iOS's
  *          BlueTool and bluetoothd open it) and the "bluetooth" registry entry for iOS's bluetoothd
  *   bt_scan=1        at bt=7, one scan as soon as the chip is up, before the console has it
- *   bt_addr=<a>      at bt=7, the chip's address, "xx:xx:xx:xx:xx:xx" (default: the phone's own, the text of
+ *   bt_addr=<a>      at bt=7, the chip's address, "8c:83:e1:02:ee:e9" (default: the phone's own, the text of
  *                    /bluetooth/bt_addr in its EFS partition, read only, as Samsung's Android gives it to the chip;
- *                    bt_addr=0: the chip keeps Broadcom's default 43:61:b2:...)
- *   bt_addr_efs=1    xnu-12377: the phone's own address from EFS:/bluetooth/bt_addr as above (read only, through the
- *                    modem's ext4 reader), when no bt_addr= is given; without it the chip keeps Broadcom's default, which
- *                    every S9 then shares. Off by default; not yet run on a phone
- *   bt_vsc=1         at bt=7, Apple's vendor commands this chip does not know answered for iOS's bluetoothd as the table of
- *                    hakios.bt_vsc.h says (a whole reply, true of this chip; nothing but vendor commands is touched);
- *                    "log": the chip's rejections of vendor commands said only. Off by default; not yet run on a phone
- *   bt_vsc_ok=LIST   (tests only) at bt=7, the status of the chip's rejection of a listed vendor command (hex opcodes, ',';
- *                    "all", "-OPCODE" to leave one out) set to 00, nothing else: malformed for commands with return
- *                    parameters (bluetoothd aborts on 0xFDDA's). Off by default
+ *                    bt_addr=0: Broadcom's default 43:61:b2:..., the same in every S9)
  *   bt_trace=N       at bt=7, the H4 packets on com.apple.uart.bluetooth, both ways, on the console: at most N lines a
  *                    second (each: the direction, the type, the opcode, event or handle, the length, the first bytes);
  *                    the packets beyond that are counted and the count said with the next line
  *   bt_keep=1        leave the chip powered at the end (default: BT_EN and BT_WAKE low once the steps are done or one fails)
  *   bt_hcd=<name>    the patch file's name in fw/ (default bcm4361B2.hcd); without it, the phone's own from VENDOR
  *   bt_module=<m>    murata or semco: which patch (bcm4361B2_<m>.hcd; default: the module Wi-Fi read in OTP, else a guess)
- *   bt_otp_wait=<s>  seconds to wait for Wi-Fi's reading of the module in OTP when both patches are on the root (120)
- *                    (xnu-12377: the root build puts both there; then the module's own is taken; 0: Murata's first at
- *                    once, as before). Only with brcmfmac=2 and up; with one patch on the root that one is taken at once
  *   bt_vendor=0      never read the patch from the phone's VENDOR partition (default: read it there with ufs=2)
  *   bt_vendor_part=<name>  the partition the patch is read from (default VENDOR)
  *   bt_expander_reset=1  at bt=2 and up, take the expander out of reset if it is held there
  *   bt_uart_mhz=<n>  UART_BT's clock in MHz, if bt=1 shows the divider or mux not as Android leaves them (default 200)
- * Each step logs what it is about to do before it does it.
+ * Each step says what it is about to do before it does it.
+ *
+ * What was checked: compiled, with the driver on and off; every register, bit and number above against the BSP files
+ * named with them; the H4 framing, the events, the .hcd reading and the divisor on a computer by tools/bcm_hci_test.c
+ * (tools/bcm-hci-test.sh); and on phone 2 (SEMCO module), bt=7 end to end. Not in QEMU (which has no such UART or
+ * expander: bt=N must not be given there).
  *
  * Sources (Samsung's GPL kernel for the S9, Scion-Project/android_kernel_samsung_exynos9810 at e5906667068e, read for
  * these facts, not copied): drivers/bluetooth/bcm43xx.c, btbcm.c, hci_bcm.c, include/net/bluetooth/hci.h,
@@ -130,13 +125,16 @@
  * (init.samsungexynos9810.rc, proprietary-files.txt: the two .hcd files).
  */
 #include <kern/clock.h>
+#include <kern/locks.h>
 #include <kern/thread.h>
 #include <libkern/OSAtomic.h>
 #include <libkern/libkern.h>
 #include <mach/mach_time.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #include <sys/hakios.exynos_hsi2c.h>
+#include <sys/hakios.exynos_acpm.h>
 #include <sys/hakios.input.h>
 #include <sys/systm.h>
 #include <sys/conf.h>
@@ -149,30 +147,44 @@
 #include <sys/kpi_mbuf.h>
 #include <sys/sys_domain.h>
 #include <sys/sysctl.h>
-#include <sys/hakios.exynos_soc.h>
+
 #include "hakios.bcm_hci.h"
-#include "hakios.bt_vsc.h"
-#if __has_include(<vm/vm_kern_xnu.h>)   /* xnu-12377 (ios-27): vnode file reader */
-#include <sys/vnode.h>
-#include <sys/vnode_internal.h>
-#include <kern/kalloc.h>
-#include "hakios.ext4ro.h"
-#endif
-#include <sys/hakios.log.h>
-#include <sys/hakios.xnu.h>
-#include "hakios.dev_strict.h"
 
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern vm_offset_t pe_arm_get_soc_base_phys(void);
+extern kern_return_t thread_terminate(thread_t thread);
+extern int thread_block(void *continuation);
+extern wait_result_t assert_wait_deadline(event_t event, wait_interrupt_t interruptible, uint64_t deadline);
+extern kern_return_t thread_wakeup_prim(event_t event, boolean_t one_thread, wait_result_t result);
+extern bool hakios_panel_asleep(void);
+extern void loader_log_line(const char *line);
 extern void HakiosBTNodeStart(const uint8_t *hci_address, uint32_t speed);
-#if !__has_include(<vm/vm_kern_xnu.h>)   /* xnu-8796 only: image/partition helpers */
+extern void delay(int usec);
 extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
-#endif
 
-#define UART_PA                 EXYNOS_UART_BT_PA
-#define CMU_PERIC1_PA           EXYNOS_CMU_PERIC1_PA
+static int say(const char *format, ...) __printflike(1, 2);
+
+static int
+say(const char *format, ...)
+{
+	char line[300];
+	va_list list;
+
+	va_start(list, format);
+	vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	loader_log_line(line);
+	return printf("%s", line);
+}
+
+/* ---- where ---------------------------------------------------------------------------------------------------- */
+
+#define UART_PA                 0x10840000UL
+#define CMU_PERIC1_PA           0x10800000UL
 #define CMU_PERIC1_SIZE         0x4000UL
-#define GPIO_ALIVE_PA           EXYNOS_GPIO_ALIVE_PA
-#define GPIO_PERIC0_PA          EXYNOS_GPIO_PERIC0_PA
-#define GPIO_PERIC1_PA          EXYNOS_GPIO_PERIC1_PA
+#define GPIO_ALIVE_PA           0x14050000UL
+#define GPIO_PERIC0_PA          0x10430000UL
+#define GPIO_PERIC1_PA          0x10830000UL
 
 /* UART_BT's clocks in CMU_PERIC1 */
 #define GATE_MANUAL             (1u << 20)
@@ -243,8 +255,8 @@ static const struct { uint16_t off; const char *name; } uart_gates[] = {
 
 static struct hakios_hsi2c bus = {
 	.name = "bt-i2c",
-	.regs_pa = EXYNOS_PERIC1_USI10_HSI2C1_PA,                  /* hsi2c@10930000: USI10_I2C of PERIC1 */
-	.usi_mode_pa = EXYNOS_PERIC1_USI10_MODE_PA,              /* USI10's mode word: I2C, as Android leaves it (the header) */
+	.regs_pa = 0x10930000,                  /* hsi2c@10930000: USI10_I2C of PERIC1 */
+	.usi_mode_pa = 0x1081103C,              /* USI10's mode word: I2C, as Android leaves it (the header) */
 	.cmu_pa = CMU_PERIC1_PA, .cmu_size = CMU_PERIC1_SIZE,
 	.gates = { 0x2050, 0x20A8, 0x210C, 0x2110 }, .ngates = 4,
 	.qch = 0x304C, .div = 0x1830, .mux = 0x0120,
@@ -253,8 +265,10 @@ static struct hakios_hsi2c bus = {
 	.ipclk_mhz = 200, .bus_hz = 100000,
 };
 
-static vm_offset_t uart, cmu, alive, peric0, peric1;
+static vm_offset_t uart, cmu, alive, peric0, peric1, fsys1_gpio;
+static bool is_8895;
 static uint32_t uart_mhz = 200;
+extern void hakios_keep(const char *format, ...) __printflike(1, 2);
 static bool powered;                    /* BT_EN driven high by this run */
 static bool i2c_up;
 static struct h4_rx rx;
@@ -290,6 +304,8 @@ deadline_ms(uint32_t ms)
 	return mach_absolute_time() + interval;
 }
 
+/* ---- pins ---------------------------------------------------------------------------------------------------- */
+
 static uint32_t
 pin_con(vm_offset_t gpio, uint32_t bank, unsigned pin)
 {
@@ -315,6 +331,14 @@ pin_output(vm_offset_t gpio, uint32_t bank, unsigned pin, bool high)
 static void
 look_pins(const char *when)
 {
+	if (is_8895) {
+		say("bt: %s: UART pins gpa4 CON %08x PUD %08x DAT %02x; BT_EN gpj1-7 fn=%x lvl=%u BT_WAKE gpj1-4 fn=%x lvl=%u HOST_WAKE gpa2-3 fn=%x lvl=%u\n",
+		    when, rd(alive, 0x0A0), rd(alive, 0x0A8), rd(alive, 0x0A4),
+		    pin_con(fsys1_gpio, 0, 7), pin_dat(fsys1_gpio, 0, 7),
+		    pin_con(fsys1_gpio, 0, 4), pin_dat(fsys1_gpio, 0, 4),
+		    pin_con(alive, 0x040, PIN_HOST_WAKE), pin_dat(alive, 0x040, PIN_HOST_WAKE));
+		return;
+	}
 	say("bt: %s: UART pins gpq0 CON %08x PUD %08x DAT %02x (RXD TXD RTS CTS want function 2, pull-up: [15:0] %04x, %04x)\n",
 	    when, rd(alive, BANK_GPQ0), rd(alive, BANK_GPQ0 + 8), rd(alive, BANK_GPQ0 + 4), UART_PINS_CON, UART_PINS_PUD);
 	say("bt: %s: BT_WAKE gpg2-0 function %x level %u; BT_HOST_WAKE gpa2-3 function %x level %u; expander reset gpg3-6 "
@@ -324,12 +348,25 @@ look_pins(const char *when)
 	    pin_dat(peric1, BANK_GPG3, PIN_EXP_RESET));
 }
 
+/* ---- UART_BT ------------------------------------------------------------------------------------------------- */
+
 /* a gate is open while hardware runs it (manual clear) or it is forced on */
+static const uint16_t uart_gates_8895[2] = { 0x207C, 0x2080 };
+
 static bool
 uart_clocks_open(void)
 {
 	bool open = true;
 
+	if (is_8895) {
+		for (unsigned i = 0; i < 2; i++) {
+			uint32_t g = rd(cmu, uart_gates_8895[i]);
+			if ((g & GATE_MANUAL) && !(g & GATE_ON)) {
+				open = false;
+			}
+		}
+		return open;
+	}
 	for (unsigned i = 0; i < sizeof(uart_gates) / sizeof(uart_gates[0]); i++) {
 		uint32_t g = rd(cmu, uart_gates[i].off);
 
@@ -343,6 +380,11 @@ uart_clocks_open(void)
 static void
 look_clocks(void)
 {
+	if (is_8895) {
+		say("bt: 8895 UART_BT: mux=%08x qch=%08x uclk=%08x pclk=%08x\n",
+		    rd(cmu, 0x0180), rd(cmu, 0x3040), rd(cmu, 0x207C), rd(cmu, 0x2080));
+		return;
+	}
 	uint32_t div = rd(cmu, UART_DIV), mux = rd(cmu, PERIC1_IP_USER_MUX);
 
 	say("bt: UART_BT's clock: PERIC1_IP_USER mux %08x (bit 4: %s), divider %08x (ratio %u: %u MHz if the input is "
@@ -378,24 +420,50 @@ bt_uart_setup(void)
 {
 	struct exynos_uart_div d;
 
+	if (is_8895) {
+		vm_offset_t cmu_top = ml_io_map(0x15A80000UL, 0x4000);
+		if (cmu_top) {
+			wr(cmu_top, 0x20D4, rd(cmu_top, 0x20D4) | GATE_MANUAL | GATE_ON);
+			wr(cmu_top, 0x10C8, (rd(cmu_top, 0x10C8) & ~0x3u) | 0x2u); /* DIV_PLL_SHARED2_DIV2 = 400 MHz */
+			for (unsigned w = 0; w < 1000 && (rd(cmu_top, 0x10C8) & (1u << 16)); w++) delay(1);
+			wr(cmu_top, 0x18D0, (rd(cmu_top, 0x18D0) & ~0xfu) | 0x1u); /* / 2 = 200 MHz */
+			for (unsigned w = 0; w < 1000 && (rd(cmu_top, 0x18D0) & (1u << 16)); w++) delay(1);
+			hakios_keep("bt: 8895 cmu_top set mux=%x div=%x gate=%x",
+			    rd(cmu_top, 0x10C8), rd(cmu_top, 0x18D0), rd(cmu_top, 0x20D4));
+		}
+		wr(cmu, 0x0180, rd(cmu, 0x0180) | (1u << 4));
+		for (unsigned w = 0; w < 1000 && (rd(cmu, 0x0180) & (1u << 7)); w++) delay(1);
+		uart_mhz = 200;
+	}
 	if (!exynos_uart_divisor(uart_mhz * 1000000u, BAUD, &d)) {
 		say("bt: 3: no divisor for %u baud from %u MHz\n", BAUD, uart_mhz);
 		return false;
 	}
 	say("bt: 3: UART_BT's clocks forced on and its Q-channel enabled; gpq0-0..3 to the UART, pulled up\n");
-	for (unsigned i = 0; i < sizeof(uart_gates) / sizeof(uart_gates[0]); i++) {
-		wr(cmu, uart_gates[i].off, rd(cmu, uart_gates[i].off) | GATE_MANUAL | GATE_ON);
+	if (is_8895) {
+		for (unsigned i = 0; i < 2; i++) {
+			wr(cmu, uart_gates_8895[i], rd(cmu, uart_gates_8895[i]) | GATE_MANUAL | GATE_ON);
+		}
+		wr(cmu, 0x3040, rd(cmu, 0x3040) | 3);
+		wr(alive, 0x0A8, (rd(alive, 0x0A8) & ~0x000ffff0u) | 0x00033330u);
+		wr(alive, 0x0A0, (rd(alive, 0x0A0) & ~0x000ffff0u) | 0x00022220u);
+	} else {
+		for (unsigned i = 0; i < sizeof(uart_gates) / sizeof(uart_gates[0]); i++) {
+			wr(cmu, uart_gates[i].off, rd(cmu, uart_gates[i].off) | GATE_MANUAL | GATE_ON);
+		}
+		wr(cmu, UART_QCH, rd(cmu, UART_QCH) | 3);
+		wr(alive, BANK_GPQ0 + 8, (rd(alive, BANK_GPQ0 + 8) & ~UART_PINS_MASK) | UART_PINS_PUD);
+		wr(alive, BANK_GPQ0, (rd(alive, BANK_GPQ0) & ~UART_PINS_MASK) | UART_PINS_CON);
 	}
-	wr(cmu, UART_QCH, rd(cmu, UART_QCH) | 3);
-	wr(alive, BANK_GPQ0 + 8, (rd(alive, BANK_GPQ0 + 8) & ~UART_PINS_MASK) | UART_PINS_PUD);
-	wr(alive, BANK_GPQ0, (rd(alive, BANK_GPQ0) & ~UART_PINS_MASK) | UART_PINS_CON);
 	say("bt: 3: the UART: out of USI reset, interrupts masked, FIFOs on and emptied, 8N1, UBRDIV %u UFRACVAL %u "
 	    "(%u baud from %u MHz)\n", d.ubrdiv, d.fracval, d.actual, uart_mhz);
-	wr(uart, USI_CON, 1);
-	delay(1);
-	wr(uart, USI_CON, 0);
-	delay(1);
-	wr(uart, USI_OPTION, USI_CLKREQ_ON);
+	if (!is_8895) {
+		wr(uart, USI_CON, 1);
+		delay(1);
+		wr(uart, USI_CON, 0);
+		delay(1);
+		wr(uart, USI_OPTION, USI_CLKREQ_ON);
+	}
 	wr(uart, UINTM, 0xf);
 	wr(uart, UINTP, 0xf);
 	wr(uart, UINTSP, 0xf);
@@ -478,6 +546,8 @@ bt_uart_loopback(void)
 	return true;
 }
 
+/* ---- the expander -------------------------------------------------------------------------------------------- */
+
 static bool
 pcal_get(uint8_t reg, uint8_t *value)
 {
@@ -533,6 +603,9 @@ look_expander(const char *when)
 static bool
 expander_up(void)
 {
+	if (is_8895) {
+		return true;
+	}
 	if (!i2c_up) {
 		say("bt: 2: the expander's bus: USI10_I2C's clocks on, USI10's mode I2C (Android's), gpp6-2/3 function 3, "
 		    "the controller reset, %u kHz\n", bus.bus_hz / 1000);
@@ -556,9 +629,21 @@ expander_up(void)
 	return look_expander("2");
 }
 
+/* ---- power --------------------------------------------------------------------------------------------------- */
+
 static void
 power_off(const char *why)
 {
+	if (is_8895) {
+		if (powered && fsys1_gpio) {
+			pin_output(fsys1_gpio, 0, 7, false);
+			powered = false;
+		}
+		if (fsys1_gpio && pin_con(fsys1_gpio, 0, 4) == 1) {
+			pin_output(fsys1_gpio, 0, 4, false);
+		}
+		return;
+	}
 	if (powered) {
 		say("bt: the chip off (%s): BT_EN low, BT_WAKE low\n", why);
 		if (!pcal_bt_en_bit(PCAL_DAT_OUT, false)) {
@@ -574,6 +659,24 @@ power_off(const char *why)
 static bool
 power_on(void)
 {
+	if (is_8895) {
+		if (hakios_acpm_init(say)) {
+			uint8_t rb0 = 0, rb1 = 0;
+			int er0 = hakios_acpm_pmic_read(HAKIOS_ACPM_PMIC_PMIC, 0x11, &rb0);
+			int eu = hakios_acpm_pmic_update(HAKIOS_ACPM_PMIC_PMIC, 0x11, 0x04, 0x04);
+			int er1 = hakios_acpm_pmic_read(HAKIOS_ACPM_PMIC_PMIC, 0x11, &rb1);
+			hakios_keep("bt: 8895 s2mps17 RTCBUF %#x->%#x (%d/%d/%d)", rb0, rb1, er0, eu, er1);
+		}
+		pin_output(fsys1_gpio, 0, 4, true);
+		pin_output(fsys1_gpio, 0, 7, false);
+		sleep_ms(10);
+		powered = true;
+		pin_output(fsys1_gpio, 0, 7, true);
+		sleep_ms(BT_POWER_MS);
+		look_pins("4");
+		hakios_keep("bt: 8895 powered UMSTAT=%x UFSTAT=%x", rd(uart, UMSTAT), rd(uart, UFSTAT));
+		return true;
+	}
 	say("bt: 4: BT_WAKE (gpg2-0) an output, high\n");
 	pin_output(peric0, BANK_GPG2, PIN_BT_WAKE, true);
 	say("bt: 4: BT_EN (expander P0_7) an output, low, as Android's probe leaves it; 10 ms\n");
@@ -604,6 +707,8 @@ power_on(void)
 	}
 	return true;
 }
+
+/* ---- HCI ----------------------------------------------------------------------------------------------------- */
 
 /*
  * A command, and its Command Complete waited for: true with its status 0 and the return parameters after the status
@@ -693,154 +798,6 @@ identify(const char *when, struct hci_local_version *v)
 	return true;
 }
 
-#if __has_include(<vm/vm_kern_xnu.h>)   /* xnu-12377 (ios-27): read .hcd from iOS root filesystem */
-/*
- * Starbite port: the patch from the iOS root filesystem (the header's note). A file of at most 1 MB, a regular one,
- * read whole into memory and kept (bt=7 may patch the chip a second time). 0 or an errno.
- */
-#define HCD_DIR                 "/private/var/hakios/bt/"
-#define HCD_MAX                 (1u << 20)
-
-static int
-root_file(const char *path, uint64_t max, uint8_t **data, uint64_t *size)
-{
-	vfs_context_t ctx = vfs_context_kernel();
-	vnode_t vp = NULLVP;
-	off_t len = 0;
-	int e, resid = 0;
-	uint8_t *buf;
-
-	if (rootvnode == NULLVP) {
-		return EAGAIN;
-	}
-	if ((e = vnode_open(path, FREAD, 0, 0, &vp, ctx)) != 0) {
-		return e;
-	}
-	if (vnode_vtype(vp) != VREG) {
-		e = EFTYPE;
-	} else if ((e = vnode_size(vp, &len, ctx)) == 0 && (len <= 0 || (uint64_t)len > max)) {
-		e = EFBIG;
-	}
-	if (e == 0) {
-		buf = kalloc_data((vm_size_t)len, Z_WAITOK | Z_ZERO);
-		if (buf == NULL) {
-			e = ENOMEM;
-		} else if ((e = vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)len, 0, UIO_SYSSPACE, 0, vfs_context_ucred(ctx),
-		    &resid, current_proc())) != 0 || resid != 0) {
-			kfree_data(buf, (vm_size_t)len);
-			e = e != 0 ? e : EIO;
-		} else {
-			*data = buf;
-			*size = (uint64_t)len;
-		}
-	}
-	(void)vnode_close(vp, FREAD, ctx);
-	return e;
-}
-
-/* is there a file at path (the root filesystem mounted)? */
-static bool
-root_has(const char *path)
-{
-	vnode_t vp = NULLVP;
-
-	if (rootvnode == NULLVP || vnode_lookup(path, 0, &vp, vfs_context_kernel()) != 0) {
-		return false;
-	}
-	vnode_put(vp);
-	return true;
-}
-
-static uint8_t *hcd_data;
-static uint64_t hcd_size;
-static char hcd_file[128];
-
-/* the candidates in turn, each second, until one is read or bt_hcd_wait seconds have gone */
-static const uint8_t *
-module_patch(char *file, size_t room, uint64_t *size)
-{
-	char arg[96] = "", module[16] = "", paths[2][128];
-	unsigned npaths = 0;
-	uint32_t wait_s = 180, otp_wait = 120, wifi_steps = 0;
-	bool guessed = false;
-	int last[2] = { 0, 0 };
-
-	if (hcd_data != NULL) {
-		strlcpy(file, hcd_file, room);
-		*size = hcd_size;
-		return hcd_data;
-	}
-	PE_parse_boot_argn("bt_hcd_wait", &wait_s, sizeof(wait_s));
-	PE_parse_boot_argn("bt_otp_wait", &otp_wait, sizeof(otp_wait));
-	PE_parse_boot_argn("brcmfmac", &wifi_steps, sizeof(wifi_steps));
-	if (wifi_steps < 2) {
-		otp_wait = 0;           /* nobody reads the chip's OTP in this run */
-	}
-	if (PE_parse_boot_arg_str("bt_hcd", arg, sizeof(arg)) && arg[0] != 0) {
-		snprintf(paths[npaths++], sizeof(paths[0]), "%s%s", arg[0] == '/' ? "" : HCD_DIR, arg);
-	} else if (PE_parse_boot_arg_str("bt_module", module, sizeof(module)) && module[0] != 0) {
-		snprintf(paths[npaths++], sizeof(paths[0]), HCD_DIR "bcm4361B2_%s.hcd", module);
-	} else {
-		guessed = true;
-		snprintf(paths[npaths++], sizeof(paths[0]), HCD_DIR "bcm4361B2_murata.hcd");
-		snprintf(paths[npaths++], sizeof(paths[0]), HCD_DIR "bcm4361B2_semco.hcd");
-	}
-	say("bt: 6: the patch from the root filesystem: %s%s%s (waiting up to %u s for it)\n", paths[0],
-	    npaths > 1 ? ", else " : "", npaths > 1 ? paths[1] : "", wait_s);
-	for (uint32_t waited = 0; ; waited++) {
-		/*
-		 * Both modules' patches on the root and nobody said which: the module's own, as Wi-Fi read it from the chip's OTP
-		 * (brcmfmac=2 and up, after wifi_delay=), waited for up to bt_otp_wait seconds while both are there; then Murata's
-		 * first, as before. One patch on the root is taken at once, as before.
-		 */
-		if (guessed && npaths == 2) {
-			const char *read = hakios_bcm4361_module();
-
-			if (read != NULL && (strcmp(read, "murata") == 0 || strcmp(read, "semco") == 0)) {
-				snprintf(paths[0], sizeof(paths[0]), HCD_DIR "bcm4361B2_%s.hcd", read);
-				npaths = 1;
-				guessed = false;
-				say("bt: 6: the module is %s's, as Wi-Fi read it from the chip's OTP: %s\n", read, paths[0]);
-			} else if (waited < otp_wait && root_has(paths[0]) && root_has(paths[1])) {
-				if (waited % 30 == 0) {
-					say("bt: 6: both patches are on the root: waiting up to %u s for Wi-Fi to read the module from the "
-					    "chip's OTP (bt_otp_wait=, bt_module=)\n", otp_wait);
-				}
-				sleep_ms(1000);
-				continue;
-			}
-		}
-		for (unsigned k = 0; k < npaths; k++) {
-			uint8_t *d = NULL;
-			uint64_t s = 0;
-
-			last[k] = root_file(paths[k], HCD_MAX, &d, &s);
-			if (last[k] == 0) {
-				hcd_data = d;
-				hcd_size = s;
-				strlcpy(hcd_file, paths[k], sizeof(hcd_file));
-				strlcpy(file, paths[k], room);
-				*size = s;
-				say("bt: 6: the patch is %s%s\n", paths[k], guessed ? ": A GUESS of the module (bt_module=murata or "
-				    "semco says which)" : "");
-				return hcd_data;
-			}
-		}
-		if (waited >= wait_s) {
-			break;
-		}
-		if (waited % 30 == 0) {
-			say("bt: 6: %s (%s, errno %d)%s: waiting\n", paths[0], rootvnode == NULLVP ? "no root filesystem yet" :
-			    "not read", last[0], npaths > 1 ? " and the other" : "");
-		}
-		sleep_ms(1000);
-	}
-	snprintf(file, room, "%s", paths[0]);
-	say("bt: 6: %s not read (errno %d%s) after %u s\n", paths[0], last[0], rootvnode == NULLVP ? ", no root filesystem" :
-	    "", wait_s);
-	return NULL;
-}
-#else   /* xnu-8796: image file and VENDOR partition */
 /*
  * The patch from fw/ under its vendor name (devices/starlte/firmware/bt/, DEVICE=starlte), else from the phone's own
  * VENDOR partition, read at run time (drivers/storage/hakios.ext4.c, with ufs=2), so that
@@ -889,14 +846,17 @@ module_patch(char *file, size_t room, uint64_t *size)
 		modules[1] = NULL;
 	}
 	for (unsigned m = 0; m < 2 && modules[m] != NULL && data == NULL; m++) {
+		static const char *const revs[] = { "B0", "B2" };
 		char name[48];
 
-		snprintf(name, sizeof(name), "bcm4361B2_%s.hcd", modules[m]);
-		if ((data = hakios_image_file("fw", name, size, NULL)) != NULL) {
-			snprintf(file, room, "fw/%s", name);
-			say("bt: 6: the patch is fw/%s of the small image%s\n", name, guessed ? ": A GUESS of the module (bt_module="
-			    "murata or semco says which)" : "");
-			break;
+		for (unsigned r = 0; r < 2 && data == NULL; r++) {
+			snprintf(name, sizeof(name), "bcm4361%s_%s.hcd", revs[r], modules[m]);
+			if ((data = hakios_image_file("fw", name, size, NULL)) != NULL) {
+				snprintf(file, room, "fw/%s", name);
+				say("bt: 6: the patch is fw/%s of the small image%s\n", name, guessed ? ": A GUESS of the module (bt_module="
+				    "murata or semco says which)" : "");
+				break;
+			}
 		}
 		for (unsigned d = 0; d < sizeof(dirs) / sizeof(dirs[0]) && data == NULL && enabled != 0; d++) {
 			snprintf(path, sizeof(path), "%sbcm4361B2_%s.hcd", dirs[d], modules[m]);
@@ -911,7 +871,6 @@ module_patch(char *file, size_t room, uint64_t *size)
 	}
 	return data;
 }
-#endif   /* __has_include(<vm/vm_kern_xnu.h>) / module_patch */
 
 static bool
 patch(void)
@@ -925,13 +884,6 @@ patch(void)
 	uint32_t sent = 0;
 	int r;
 
-	/* note: for xnu-8796 the file name default is "bcm4361B2.hcd" (see declaration above); for 12377 it is "" */
-#if __has_include(<vm/vm_kern_xnu.h>)   /* xnu-12377: patch from iOS root filesystem */
-	data = module_patch(file, sizeof(file), &size);
-	if (data == NULL) {
-		say("bt: 6: SKIPPED: no patch (put the phone's own bcm4361B2_<module>.hcd, from its VENDOR partition, in "
-		    HCD_DIR ", or name one with bt_hcd=<path>)\n");
-#else   /* xnu-8796: image file first, then VENDOR */
 	PE_parse_boot_arg_str("bt_hcd", file, sizeof(file));
 	for (int tries = 0; tries < 10 && data == NULL; tries++) {
 		data = hakios_image_file("fw", file, &size, NULL);
@@ -950,7 +902,6 @@ patch(void)
 	if (data == NULL) {
 		say("bt: 6: no patch: neither fw/%s of the small image nor the phone's VENDOR (/firmware/bcm4361B2_<module>.hcd, "
 		    "with ufs=2; devices/starlte/BLUETOOTH.md)\n", file);
-#endif   /* __has_include(<vm/vm_kern_xnu.h>) / patch loading */
 		return false;
 	}
 	r = bcm_hcd_check(data, (size_t)size, &info);
@@ -991,6 +942,8 @@ patch(void)
 	fifo_reset();
 	return true;
 }
+
+/* ---- bt=7: the link at speed, the chip kept, and the USB console's "bt" ---------------------------------------- */
 
 #define BCM_UPDATE_BAUD         0xFC18  /* hci_bcm.c:117: two zero bytes, the rate le32 */
 #define BCM_UART_CLOCK          0xFC45  /* hci_bcm.c:106: 1 = 48 MHz, needed above 3 Mbaud */
@@ -1041,7 +994,7 @@ uart_set_baud(uint32_t baud)
 	return true;
 }
 
-/* hci_bcm.c's bcm_set_baudrate(): the clock at 48 MHz above 3 Mbaud, then 0xFC18 answered at the old rate, then the new rate */
+/* hci_bcm.c's bcm_set_baudrate(): the clock at 48 MHz above 3 Mbaud, 0xFC18 answered at the old rate, then ours */
 static bool
 raise_baud(uint32_t baud)
 {
@@ -1074,11 +1027,10 @@ raise_baud(uint32_t baud)
 	return true;
 }
 
-/* an address for the console: its last two bytes only (the phone's own and its neighbours' stay off the logs) */
 static void
 addr_text(const uint8_t *a, char *out, size_t cap)
 {
-	snprintf(out, cap, "..:..:..:..:%02x:%02x", a[1], a[0]);
+	snprintf(out, cap, "%02x:%02x:%02x:%02x:%02x:%02x", a[5], a[4], a[3], a[2], a[1], a[0]);
 }
 
 /* a name from EIR or advertising data: 0x09 complete name, else 0x08 shortened */
@@ -1201,7 +1153,7 @@ scan_event(const uint8_t *event)
 	}
 }
 
-/* read events for up to ms, or until until_set is set, and pass each to scan_event() */
+/* events for a while, each to the scan */
 static void
 collect(uint32_t ms, volatile bool *until_set)
 {
@@ -1327,6 +1279,8 @@ hakios_bt_console(const char *arg)
 	thread_deallocate(thread);
 }
 
+/* ---- bt=7: /dev/cu.bluetooth, the chip's HCI for user space ------------------------------------------------------ */
+
 /*
  * What iOS's bluetoothd opens on an iPhone whose controller is on a UART (its strings: "/dev/cu.bluetooth",
  * "/dev/uart.bluetooth", "No valid serial port found (tried cu.bluetooth and uart.bluetooth)"): a serial port, H4 on it.
@@ -1338,12 +1292,13 @@ hakios_bt_console(const char *arg)
 static struct tty *bt_tty;
 static volatile bool pump_running;
 static volatile SInt32 kctl_owns;       /* 1 while a com.apple.uart.bluetooth client has the UART (below) */
+static int bt_pump_event;
 static void kctl_pump(int *in);
 
 static void
 bt_tty_start(__unused struct tty *tp)
 {
-	/* the pump takes t_outq within a millisecond */
+	(void)thread_wakeup_prim((event_t)&bt_pump_event, FALSE, THREAD_AWAKENED);
 }
 
 static int
@@ -1363,6 +1318,7 @@ static void
 bt_tty_pump(__unused void *arg, __unused wait_result_t w)
 {
 	static uint8_t buf[256];
+	uint32_t idle_streak = 0;
 
 	for (;;) {
 		struct tty *tp = bt_tty;
@@ -1389,8 +1345,18 @@ bt_tty_pump(__unused void *arg, __unused wait_result_t w)
 		if (kctl_owns) {
 			kctl_pump(&in);
 		}
-		if (out == 0 && in == 0) {
-			sleep_ms(1);
+		if (out != 0 || in != 0) {
+			idle_streak = 0;
+		} else {
+			if (idle_streak < 1000) {
+				idle_streak++;
+			}
+			uint32_t wait_ms = (idle_streak < 200) ? 1u : (hakios_panel_asleep() ? 50u : 10u);
+			uint64_t wait_span;
+
+			nanoseconds_to_absolutetime((uint64_t)wait_ms * NSEC_PER_MSEC, &wait_span);
+			(void)assert_wait_deadline((event_t)&bt_pump_event, THREAD_UNINT, mach_absolute_time() + wait_span);
+			(void)thread_block(NULL);
 		}
 	}
 }
@@ -1508,41 +1474,26 @@ bt_cu_stop(__unused struct tty *tp, __unused int rw)
 	return 0;
 }
 
-/*
- * hakios_dev_strict=1 (drivers/core/hakios.platform.c): /dev/cu.bluetooth, uart.bluetooth and tty.bluetooth are
- * opened only by root and by bluetoothd and BlueTool (both run as mobile here), and so is the control below
- */
-static const char *const bt_cu_open_programs[] = { "/usr/sbin/bluetoothd", "/usr/sbin/BlueTool", NULL };
-
-static int
-bt_cu_open_strict(dev_t dev, int flags, int type, proc_t p)
-{
-	if (hakios_dev_open_check("/dev/*.bluetooth", bt_cu_open_programs) != 0) {
-		return EPERM;
-	}
-	return bt_cu_open(dev, flags, type, p);
-}
-
 static const struct cdevsw bt_cdevsw = {
-	.d_open = bt_cu_open_strict, .d_close = bt_cu_close, .d_read = bt_cu_read, .d_write = bt_cu_write,
+	.d_open = bt_cu_open, .d_close = bt_cu_close, .d_read = bt_cu_read, .d_write = bt_cu_write,
 	.d_ioctl = bt_cu_ioctl, .d_stop = bt_cu_stop, .d_reset = eno_reset, .d_ttys = NULL, .d_select = bt_cu_select,
 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = D_TTY
 };
 
 /*
- * com.apple.uart.bluetooth: the UART as iOS's BlueTool (16.5) opens it. BlueTool does not open a /dev node. It makes a
- * PF_SYSTEM stream socket, asks CTLIOCGINFO for the kernel control of that name (default com.apple.uart.bluetooth, or
- * $BT_UART), connects, and reads and sets termios with get/setsockopt at SYSPROTO_CONTROL (TIOCGETA and TIOCSETA).
- * It writes H4 with write() and reads with read() until it has as many bytes as it asked for. A control registered for
- * datagrams refuses its connect (EPROTOTYPE). Without the control, BlueTool commands that need the chip report "Device
- * not open yet", and bluetoothd's boot of the chip through BlueTool fails. bluetoothd's own transport
- * (BT_HCI_TRANSPORT=H4:POSIX:<name>,<rate>) is the same kind of socket, so it opens this control too.
- *
- * While neither the tty nor the console holds the UART, the control passes H4 through: what is sent goes out as it
- * comes, and what the chip sends is queued to the socket as it is read. The rate is the kernel's (raised at bt=7), so a
- * rate set through termios is answered but not followed. One client at a time, the newest: BlueTool keeps its socket
- * open after its scripts, so a new connection (bluetoothd's) takes the UART from it, as does an open of
- * /dev/cu.bluetooth. The client cut off finds its writes failing with ENXIO.
+ * com.apple.uart.bluetooth: the UART as iOS's BlueTool opens it. BlueTool 16.5 ("device -D", or "device -d <name>")
+ * does not open a /dev node: it makes a PF_SYSTEM stream socket, asks CTLIOCGINFO for the kernel control of that name
+ * (default com.apple.uart.bluetooth, or $BT_UART), connects to it, reads and sets termios with get/setsockopt at
+ * SYSPROTO_CONTROL (the option numbers are TIOCGETA and TIOCSETA), writes H4 with write() and reads it with read()
+ * until it has as many bytes as it asked for (a control registered for datagrams refuses its connect: EPROTOTYPE). With
+ * no such control, every BlueTool command that needs the chip says "Device not open yet" and bluetoothd's boot of the
+ * chip through BlueTool fails (seen on the phone, 3 November). bluetoothd's own transport
+ * (BT_HCI_TRANSPORT=H4:POSIX:<name>,<rate>, its "POSIX" driver) is the same kind of socket, so it opens this control
+ * too. So the same UART, when neither the tty nor the console has it: what is sent goes out as it comes; what the chip
+ * sends is queued to the socket as it is read; the rate is the kernel's (the chip was raised to it at bt=7), so a rate
+ * set through termios is answered and not followed. One client at a time, the newest: BlueTool keeps its socket open
+ * after its scripts, so a new connection (bluetoothd's) takes the UART from it, as does an open of /dev/cu.bluetooth;
+ * the client cut off finds its writes failing with ENXIO.
  */
 /*
  * bt_trace=N: what goes over com.apple.uart.bluetooth, packet by packet, as the console can take it (N lines a second;
@@ -1552,6 +1503,52 @@ static const struct cdevsw bt_cdevsw = {
  * is said once and the reader looks for the next one (the stream has lost its framing: that is worth seeing).
  */
 static uint32_t trace_per_s;
+static uint32_t bt_log_on = 1;
+#define BT_LOG_CAP 32768u
+static LCK_GRP_DECLARE(bt_log_grp, "hakios-bt-log");
+static LCK_SPIN_DECLARE(bt_log_lock, &bt_log_grp);
+static char bt_log_ring[BT_LOG_CAP];
+static uint32_t bt_log_pos, bt_log_total;
+
+static void
+bt_log_append(const char *s, size_t n)
+{
+	lck_spin_lock(&bt_log_lock);
+	for (size_t i = 0; i < n; i++) {
+		bt_log_ring[bt_log_pos] = s[i];
+		bt_log_pos = (bt_log_pos + 1) % BT_LOG_CAP;
+	}
+	bt_log_total += (uint32_t)n;
+	lck_spin_unlock(&bt_log_lock);
+}
+
+static int
+bt_log_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	if (req->newptr != USER_ADDR_NULL) {
+		lck_spin_lock(&bt_log_lock);
+		bt_log_pos = 0;
+		bt_log_total = 0;
+		lck_spin_unlock(&bt_log_lock);
+		return 0;
+	}
+	static char out[BT_LOG_CAP + 1];
+	uint32_t len;
+	lck_spin_lock(&bt_log_lock);
+	if (bt_log_total <= BT_LOG_CAP) {
+		len = bt_log_total;
+		memcpy(out, bt_log_ring, len);
+	} else {
+		uint32_t first = BT_LOG_CAP - bt_log_pos;
+		memcpy(out, bt_log_ring + bt_log_pos, first);
+		memcpy(out + first, bt_log_ring, bt_log_pos);
+		len = BT_LOG_CAP;
+	}
+	out[len] = 0;
+	lck_spin_unlock(&bt_log_lock);
+	return SYSCTL_OUT(req, out, len + 1);
+}
+
 /*
  * Also sysctl kern.hakios.bt_trace (the console's "sysctl kern.hakios.bt_trace=60"): the boot-arg is the last of a long
  * line and the loader cuts what does not fit in the kernel's 607 characters from its end, so it can be lost there.
@@ -1559,12 +1556,16 @@ static uint32_t trace_per_s;
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_UINT(_kern_hakios, OID_AUTO, bt_trace, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &trace_per_s, 0,
     "bt=7: H4 packets on com.apple.uart.bluetooth to the console, at most this many lines a second (0: none)");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, bt_log_on, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &bt_log_on, 0,
+    "bt=7: capture H4 packets into kern.hakios.bt_log ring buffer (1: on)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, bt_log, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
+    bt_log_sysctl, "A", "");
 struct h4_trace {
 	const char *dir;                /* "H>" host to chip, "<C" chip to host */
 	uint8_t type;                   /* 0: waiting for a type byte */
 	uint8_t hdr[4], hlen, hneed;
 	uint32_t plen, pgot;
-	uint8_t first[16];
+	uint8_t first[32];
 	uint32_t junk;
 };
 static struct h4_trace trace_out = { .dir = "H>" }, trace_in = { .dir = "<C" };
@@ -1574,21 +1575,11 @@ static uint32_t trace_lines, trace_skipped;
 static void
 trace_line(struct h4_trace *t)
 {
-	char line[200];
+	char line[256];
 	uint64_t now = mach_absolute_time(), ns;
 	uint32_t keep = t->pgot < sizeof(t->first) ? t->pgot : (uint32_t)sizeof(t->first);
 	int at;
 
-	absolutetime_to_nanoseconds(now - trace_window, &ns);
-	if (ns >= NSEC_PER_SEC) {
-		trace_window = now;
-		trace_lines = 0;
-	}
-	if (trace_lines >= trace_per_s) {
-		trace_skipped++;
-		return;
-	}
-	trace_lines++;
 	absolutetime_to_nanoseconds(now, &ns);
 	at = snprintf(line, sizeof(line), "bt: %llu.%03llu %s ", ns / NSEC_PER_SEC, (ns / NSEC_PER_MSEC) % 1000, t->dir);
 	switch (t->type) {
@@ -1608,17 +1599,26 @@ trace_line(struct h4_trace *t)
 	}
 	at += snprintf(line + at, sizeof(line) - at, " len %u:", t->plen);
 	for (uint32_t i = 0; i < keep && at < (int)sizeof(line) - 8; i++) {
-		/* the address's first four bytes left out of Write_BD_ADDR (FC01) and of Read_BD_ADDR's (1009) reply */
-		bool hide = (t->type == 1 && (t->hdr[0] | t->hdr[1] << 8) == 0xFC01 && i >= 2 && i < 6) || (t->type == 4 &&
-		    t->hdr[0] == 0x0E && keep > 3 && (t->first[1] | t->first[2] << 8) == 0x1009 && i >= 6 && i < 10) ||
-		    /* and a neighbour's, in an LE advertising report (legacy 02 or extended 0D) or an inquiry result (02, 22, 2F) */
-		    (t->type == 4 && t->hdr[0] == 0x3E && ((t->first[0] == 0x02 && i >= 6 && i < 10) || (t->first[0] == 0x0D &&
-		    i >= 7 && i < 11))) || (t->type == 4 && (t->hdr[0] == 0x02 || t->hdr[0] == 0x22 || t->hdr[0] == 0x2F) &&
-		    i >= 3 && i < 7);
-
-		at += hide ? snprintf(line + at, sizeof(line) - at, " ..") : snprintf(line + at, sizeof(line) - at, " %02x",
-		    t->first[i]);
+		at += snprintf(line + at, sizeof(line) - at, " %02x", t->first[i]);
 	}
+	if (bt_log_on) {
+		char rline[260];
+		int rn = snprintf(rline, sizeof(rline), "%s\n", line);
+		if (rn > 0) bt_log_append(rline, (size_t)rn);
+	}
+	if (trace_per_s == 0) {
+		return;
+	}
+	absolutetime_to_nanoseconds(now - trace_window, &ns);
+	if (ns >= NSEC_PER_SEC) {
+		trace_window = now;
+		trace_lines = 0;
+	}
+	if (trace_lines >= trace_per_s) {
+		trace_skipped++;
+		return;
+	}
+	trace_lines++;
 	if (trace_skipped != 0 && at < (int)sizeof(line) - 40) {
 		at += snprintf(line + at, sizeof(line) - at, " (%u not shown before)", trace_skipped);
 		trace_skipped = 0;
@@ -1630,7 +1630,7 @@ trace_line(struct h4_trace *t)
 static void
 trace_bytes(struct h4_trace *t, const uint8_t *b, size_t n)
 {
-	if (trace_per_s == 0) {
+	if (trace_per_s == 0 && bt_log_on == 0) {
 		return;
 	}
 	for (size_t i = 0; i < n; i++) {
@@ -1673,12 +1673,9 @@ trace_bytes(struct h4_trace *t, const uint8_t *b, size_t n)
 	}
 }
 
-static void vsc_reset(void);           /* bt_vsc: a new client starts at a packet's start (below) */
-static struct bt_vsc vsc;
-static bool vsc_on;
 static kern_ctl_ref kctl_ref;
 static volatile u_int32_t kctl_unit;
-static uint8_t kctl_rx[512];            /* read from the chip, not yet taken by the socket (an event at least) */
+static uint8_t kctl_rx[256];            /* read from the chip, not yet taken by the socket */
 static size_t kctl_rx_len;
 static uint32_t kctl_bytes_in, kctl_bytes_out;
 static uint32_t kctl_full;               /* times the socket had no room (bt_trace) */
@@ -1699,7 +1696,6 @@ kctl_connect(__unused kern_ctl_ref ref, struct sockaddr_ctl *sac, void **unitinf
 	}
 	kctl_unit = sac->sc_unit;
 	kctl_rx_len = 0;
-	vsc_reset();
 	kctl_bytes_in = kctl_bytes_out = 0;
 	trace_out.type = trace_in.type = 0;
 	trace_out.junk = trace_in.junk = 0;
@@ -1708,17 +1704,6 @@ kctl_connect(__unused kern_ctl_ref ref, struct sockaddr_ctl *sac, void **unitinf
 	say("bt: com.apple.uart.bluetooth: connected (unit %u) by pid %d, the chip at %u baud\n", sac->sc_unit,
 	    proc_pid(current_proc()), link_baud);
 	return 0;
-}
-
-/* hakios_dev_strict=1: the control too only for root, bluetoothd and BlueTool (as /dev/cu.bluetooth) */
-static errno_t
-kctl_connect_strict(kern_ctl_ref ref, struct sockaddr_ctl *sac, void **unitinfo)
-{
-	*unitinfo = NULL;
-	if (hakios_dev_open_check("the kernel control com.apple.uart.bluetooth", bt_cu_open_programs) != 0) {
-		return EPERM;
-	}
-	return kctl_connect(ref, sac, unitinfo);
 }
 
 static errno_t
@@ -1733,13 +1718,11 @@ kctl_disconnect(__unused kern_ctl_ref ref, u_int32_t unit, __unused void *unitin
 	return 0;
 }
 
-static void vsc_xnote(void);
-
 static errno_t
 kctl_send(__unused kern_ctl_ref ref, u_int32_t unit, __unused void *unitinfo, mbuf_t m, __unused int flags)
 {
-	uint8_t buf[256], out[2 * BT_VSC_OUT_MAX];
-	size_t len = mbuf_pkthdr_len(m), off = 0, olen = 0;
+	uint8_t buf[256];
+	size_t len = mbuf_pkthdr_len(m), off = 0;
 	errno_t error = 0;
 
 	if (!kctl_owns || unit != kctl_unit) {
@@ -1750,30 +1733,18 @@ kctl_send(__unused kern_ctl_ref ref, u_int32_t unit, __unused void *unitinfo, mb
 
 		if (mbuf_copydata(m, off, n, buf) != 0) {
 			error = EINVAL;
-			continue;
-		}
-		/* bt_vsc: a command is held until it is whole, and may go as another (hakios.bt_vsc.h) */
-		for (size_t k = 0; vsc_on && k < n && error == 0; k++) {
-			olen += bt_vsc_host_byte(&vsc, buf[k], out + olen);
-			if (olen > sizeof(out) - BT_VSC_OUT_MAX || k == n - 1) {
-				error = olen == 0 || bt_write(out, olen, 2000) ? 0 : EIO;
-				trace_bytes(&trace_out, out, error == 0 ? olen : 0);
-				olen = 0;
-			}
-		}
-		if (vsc_on) {
-			vsc_xnote();
 		} else if (!bt_write(buf, n, 2000)) {
 			error = EIO;
 		} else {
 			trace_bytes(&trace_out, buf, n);
-		}
-		if (error == 0) {
 			off += n;
 			kctl_bytes_out += (uint32_t)n;
 		}
 	}
 	mbuf_freem(m);
+	if (error == 0) {
+		(void)thread_wakeup_prim((event_t)&bt_pump_event, FALSE, THREAD_AWAKENED);
+	}
 	return error;
 }
 
@@ -1826,56 +1797,6 @@ kctl_setopt(__unused kern_ctl_ref ref, __unused u_int32_t unit, __unused void *u
 	return 0;
 }
 
-/* bt_vsc= and bt_vsc_ok= (above; hakios.bt_vsc.h): the filter on the chip's replies to vendor commands, per client */
-static void
-vsc_reset(void)
-{
-	bt_vsc_reset(&vsc);
-}
-
-static void
-vsc_init(void)
-{
-	char arg[128];
-
-	if (PE_parse_boot_arg_str("bt_vsc", arg, sizeof(arg)) && strcmp(arg, "0") != 0) {
-		vsc.table = strcmp(arg, "log") != 0;
-		vsc.log = true;
-	}
-	if (PE_parse_boot_arg_str("bt_vsc_ok", arg, sizeof(arg))) {
-		bt_vsc_parse_ok(&vsc, arg);
-		vsc.log = true;
-	}
-	vsc_on = vsc.log;
-	if (vsc_on) {
-		say("bt: vendor commands the chip rejects are said; %s%s\n", vsc.table ? "those in hakios.bt_vsc.h's table answered "
-		    "as it says" : "none answered by the table", vsc.ok_all || vsc.ok_n ? "; bt_vsc_ok (tests): others answered 00" : "");
-	}
-}
-
-/* the client's side (kctl_send): a vendor command's first translation */
-static void
-vsc_xnote(void)
-{
-	if (vsc.xnote) {
-		vsc.xnote = false;
-		say("bt: vendor command %#06x: sent as %#06x for this chip: %s\n", bt_vsc_table[vsc.xnote_rule].opcode,
-		    bt_vsc_table[vsc.xnote_rule].to, bt_vsc_table[vsc.xnote_rule].what);
-	}
-}
-
-/* the chip's side (the pump): a vendor command's first rejection */
-static void
-vsc_note(void)
-{
-	if (vsc.note) {
-		vsc.note = false;
-		say("bt: vendor command %#06x: status %02x from the chip%s%s\n", vsc.note_opcode, vsc.note_status, vsc.note_rule >= 0 ?
-		    ": answered for iOS: " : vsc.note_rule == -2 ? ": answered 00 for iOS (bt_vsc_ok)" : "", vsc.note_rule >= 0 ?
-		    bt_vsc_table[vsc.note_rule].what : "");
-	}
-}
-
 /* from the pump: what the chip sent, to the socket, while it has room */
 static void
 kctl_pump(int *in)
@@ -1884,13 +1805,8 @@ kctl_pump(int *in)
 	int c;
 
 	while (kctl_owns && *in < 1024) {
-		while (kctl_rx_len + BT_VSC_OUT_MAX <= sizeof(kctl_rx) && (c = bt_getc()) >= 0) {
-			if (vsc_on) {
-				kctl_rx_len += bt_vsc_chip_byte(&vsc, (uint8_t)c, kctl_rx + kctl_rx_len);
-				vsc_note();
-			} else {
-				kctl_rx[kctl_rx_len++] = (uint8_t)c;
-			}
+		while (kctl_rx_len < sizeof(kctl_rx) && (c = bt_getc()) >= 0) {
+			kctl_rx[kctl_rx_len++] = (uint8_t)c;
 		}
 		if (kctl_rx_len == 0) {
 			return;
@@ -1918,13 +1834,12 @@ kctl_publish(void)
 	strlcpy(reg.ctl_name, "com.apple.uart.bluetooth", sizeof(reg.ctl_name));
 	reg.ctl_flags = CTL_FLAG_REG_SOCK_STREAM;      /* a stream, as BlueTool's socket; not privileged: it runs as mobile */
 	reg.ctl_recvsize = 64 * 1024;
-	reg.ctl_connect = kctl_connect_strict;
+	reg.ctl_connect = kctl_connect;
 	reg.ctl_disconnect = kctl_disconnect;
 	reg.ctl_send = kctl_send;
 	reg.ctl_getopt = kctl_getopt;
 	reg.ctl_setopt = kctl_setopt;
 	PE_parse_boot_argn("bt_trace", &trace_per_s, sizeof(trace_per_s));
-	vsc_init();
 	e = ctl_register(&reg, &kctl_ref);
 	say("bt: com.apple.uart.bluetooth: %s (%d)\n", e == 0 ? "the kernel control for BlueTool" : "not registered", e);
 }
@@ -1961,7 +1876,7 @@ bt_tty_publish(void)
 	    link_baud);
 }
 
-/* "xx:xx:xx:xx:xx:xx" (text, upper or lower case) into HCI's order (last byte first), or false */
+/* "8C:83:E1:02:EE:E9" (a line of text, upper or lower case) into HCI's order (the last byte first), or false */
 static bool
 addr_parse(const char *t, size_t n, uint8_t out[6])
 {
@@ -1996,54 +1911,17 @@ addr_parse(const char *t, size_t n, uint8_t out[6])
  * The phone's own address for the chip, as Samsung's Android gives it: the text in /efs/bluetooth/bt_addr (the EFS
  * partition, read here and never written: drivers/storage/hakios.ext4.c, the phone's storage up as for the patch),
  * sent with Broadcom's Write_BD_ADDR (0xFC01, the address in HCI's order: btbcm.c:93 btbcm_set_bdaddr()). Without it the
- * chip keeps Broadcom's default, 43:61:b2:00:1f:ac, and two devices with the same address can be confused for one
- * another by a peer (two phones near each other, or a headset paired with both). bt_addr=<a> gives an address;
- * bt_addr=0 keeps the default.
+ * chip answers with Broadcom's default, 43:61:b2:00:1f:ac, which every S9 then has: two phones near each other, or a
+ * headset paired with both, take one for the other. bt_addr=<a> gives one; bt_addr=0 keeps the default.
  */
 #define HCI_BCM_WRITE_BD_ADDR   0xFC01
-
-#if __has_include(<vm/vm_kern_xnu.h>)   /* xnu-12377: EFS through the modem's read-only ext4 reader */
-static int
-efs_read(__unused void *ctx, uint64_t off, void *dst, uint32_t len)
-{
-	return hakios_ufs_read_partition("EFS", off, dst, len, NULL);
-}
-
-/* bt_addr_efs=1: the text of EFS:/bluetooth/bt_addr (hakios.ext4ro.h: no write path; EFS is not mounted). Not yet run */
-static bool
-efs_addr(uint8_t want[6])
-{
-	struct ext4ro fs = { .read = efs_read, .ctx = NULL };
-	uint8_t text[64];
-	uint64_t got = 0;
-	bool ok = false;
-
-	if (ext4ro_open(&fs) != 0 || fs.block_size == 0 || fs.block_size > 65536) {
-		return false;
-	}
-	fs.blk = kalloc_data(fs.block_size, Z_WAITOK);
-	fs.blk2 = kalloc_data(fs.block_size, Z_WAITOK);
-	if (fs.blk != NULL && fs.blk2 != NULL && ext4ro_read_file(&fs, "/bluetooth/bt_addr", text, sizeof(text), &got) == 0) {
-		ok = addr_parse((const char *)text, (size_t)got, want);
-	}
-	if (fs.blk != NULL) {
-		kfree_data(fs.blk, fs.block_size);
-	}
-	if (fs.blk2 != NULL) {
-		kfree_data(fs.blk2, fs.block_size);
-	}
-	return ok;
-}
-#endif
 
 static void
 set_own_address(void)
 {
 	char arg[24] = "", a[20];
-#if !__has_include(<vm/vm_kern_xnu.h>)   /* xnu-8796: EFS reader variables */
 	const uint8_t *data = NULL;
 	uint64_t size = 0;
-#endif
 	uint8_t want[6], ret[255], rl = 0;
 	const char *from;
 
@@ -2057,26 +1935,13 @@ set_own_address(void)
 			return;
 		}
 		from = "bt_addr=";
+	} else if (hakios_partition_file("EFS", "/efs", "/bluetooth/bt_addr", 64, &data, &size) == 0 && data != NULL &&
+	    addr_parse((const char *)data, (size_t)size, want)) {
+		from = "the phone's EFS:/bluetooth/bt_addr";
 	} else {
-#if __has_include(<vm/vm_kern_xnu.h>)   /* xnu-12377: EFS read only with bt_addr_efs=1 (efs_addr() below) */
-		uint32_t efs = 0;
-
-		if (!PE_parse_boot_argn("bt_addr_efs", &efs, sizeof(efs)) || efs == 0 || !efs_addr(want)) {
-			say("bt: 7: no bt_addr=<a>%s: the chip keeps its default\n", efs ? ", and EFS:/bluetooth/bt_addr not read or "
-			    "not an address" : " (bt_addr_efs=1 reads the phone's own from EFS:/bluetooth/bt_addr)");
-			return;
-		}
-		from = "the phone's EFS:/bluetooth/bt_addr (bt_addr_efs=1)";
-#else   /* xnu-8796: read address from EFS partition */
-		if (hakios_partition_file("EFS", "/efs", "/bluetooth/bt_addr", 64, &data, &size) == 0 && data != NULL &&
-		    addr_parse((const char *)data, (size_t)size, want)) {
-			from = "the phone's EFS:/bluetooth/bt_addr";
-		} else {
-			say("bt: 7: no address of the phone's own (EFS:/bluetooth/bt_addr not read, or not an address): the chip keeps "
-			    "its default\n");
-			return;
-		}
-#endif   /* __has_include(<vm/vm_kern_xnu.h>) / EFS reader */
+		say("bt: 7: no address of the phone's own (EFS:/bluetooth/bt_addr not read, or not an address): the chip keeps "
+		    "its default\n");
+		return;
 	}
 	addr_text(want, a, sizeof(a));
 	if (!hci(HCI_BCM_WRITE_BD_ADDR, want, 6, ret, &rl, CMD_TIMEOUT_MS, false)) {
@@ -2098,7 +1963,7 @@ stage7(void)
 	if (baud != BAUD && !raise_baud(baud)) {
 		struct hci_local_version v;
 
-		/* the chip may be at the new rate while the UART is not: restart and patch the chip, and stay at 115200 */
+		/* the chip may be at the new rate and we not: start it again, patch it again, and stay at 115200 */
 		say("bt: 7: %u baud did not work: the chip off and on again, patched again, kept at %u\n", baud, BAUD);
 		power_off("the rate did not take");
 		sleep_ms(200);
@@ -2127,6 +1992,8 @@ stage7(void)
 	return true;
 }
 
+/* ---- the steps ----------------------------------------------------------------------------------------------- */
+
 static void
 bt_thread(void *arg, wait_result_t wr_unused)
 {
@@ -2139,12 +2006,16 @@ bt_thread(void *arg, wait_result_t wr_unused)
 	if (uart_mhz < 26 || uart_mhz > 400) {
 		uart_mhz = 200;
 	}
-	uart = ml_io_map(UART_PA, 0x1000);
+	uart = ml_io_map(is_8895 ? 0x10830000UL : UART_PA, 0x1000);
 	cmu = ml_io_map(CMU_PERIC1_PA, CMU_PERIC1_SIZE);
-	alive = ml_io_map(GPIO_ALIVE_PA, 0x1000);
-	peric0 = ml_io_map(GPIO_PERIC0_PA, 0x1000);
-	peric1 = ml_io_map(GPIO_PERIC1_PA, 0x1000);
-	if (!uart || !cmu || !alive || !peric0 || !peric1 || !hakios_hsi2c_map(&bus, say)) {
+	alive = ml_io_map(is_8895 ? 0x164B0000UL : GPIO_ALIVE_PA, 0x1000);
+	if (is_8895) {
+		fsys1_gpio = ml_io_map(0x11430000UL, 0x1000);
+	} else {
+		peric0 = ml_io_map(GPIO_PERIC0_PA, 0x1000);
+		peric1 = ml_io_map(GPIO_PERIC1_PA, 0x1000);
+	}
+	if (!uart || !cmu || !alive || (is_8895 ? !fsys1_gpio : (!peric0 || !peric1 || !hakios_hsi2c_map(&bus, say)))) {
 		say("bt: a block could not be mapped: off\n");
 		goto out;
 	}
@@ -2164,8 +2035,21 @@ bt_thread(void *arg, wait_result_t wr_unused)
 	if (!expander_up() || steps < 3) {
 		goto out;
 	}
-	if (!bt_uart_setup() || !bt_uart_loopback()) {
-		goto out;
+	if (is_8895) {
+		uint32_t mux0 = rd(cmu, 0x0180);
+		if (!(mux0 & (1u << 4))) {
+			uart_mhz = 26;
+		}
+		hakios_keep("bt: 8895 mux=%x mhz=%u qch=%x uclk=%x pclk=%x",
+		    mux0, uart_mhz, rd(cmu, 0x3040), rd(cmu, 0x207C), rd(cmu, 0x2080));
+	}
+	{
+		bool ok_set = bt_uart_setup();
+		bool ok_lb = ok_set ? bt_uart_loopback() : false;
+		hakios_keep("bt: 8895 setup=%d loopback=%d", ok_set, ok_lb);
+		if (!ok_lb) {
+			goto out;
+		}
 	}
 	say("bt: 3: flow control on (RTS/CTS, as Android's)\n");
 	wr(uart, UMCON, UMCON_AFC);
@@ -2175,20 +2059,59 @@ bt_thread(void *arg, wait_result_t wr_unused)
 	if (!power_on() || steps < 5) {
 		goto done;
 	}
-	if (!identify("5", &rom) || steps < 6) {
-		goto done;
+	{
+		bool ok_id = identify("5", &rom);
+		if (!ok_id && is_8895) {
+			static const uint32_t try_hz[] = { 133250000u, 26000000u };
+			for (unsigned k = 0; k < 2 && !ok_id; k++) {
+				struct exynos_uart_div d;
+				if (try_hz[k] == 26000000u) {
+					wr(cmu, 0x0180, rd(cmu, 0x0180) & ~(1u << 4));
+					uart_mhz = 26;
+				} else {
+					wr(cmu, 0x0180, rd(cmu, 0x0180) | (1u << 4));
+					uart_mhz = 133;
+				}
+				if (exynos_uart_divisor(try_hz[k], BAUD, &d)) {
+					fifo_reset();
+					wr(uart, UBRDIV, d.ubrdiv);
+					wr(uart, UFRACVAL, d.fracval);
+					ok_id = identify("5", &rom);
+				}
+			}
+		}
+		hakios_keep("bt: 8895 id5=%d mhz=%u ucon=%x mux=%x gpa4=%x/%x/%x gpj1=%x/%x utr=%x uer=%x ufs=%x ums=%x",
+		    ok_id, uart_mhz, rd(uart, UCON), rd(cmu, 0x0180),
+		    rd(alive, 0x0A0), rd(alive, 0x0A4), rd(alive, 0x0A8),
+		    rd(fsys1_gpio, 0x00), rd(fsys1_gpio, 0x04),
+		    rd(uart, UTRSTAT), rd(uart, UERSTAT), rd(uart, UFSTAT), rd(uart, UMSTAT));
+		if (!ok_id || steps < 6) {
+			goto done;
+		}
 	}
-	if (!patch() || !identify("6", &patched)) {
-		goto done;
+	{
+		bool ok_p = patch();
+		bool ok_id6 = ok_p ? identify("6", &patched) : false;
+		hakios_keep("bt: 8895 patch=%d id6=%d", ok_p, ok_id6);
+		if (!ok_id6) {
+			goto done;
+		}
 	}
+	hakios_keep("bt: patched %u.%u.%u build %u -> %u.%u.%u build %u",
+	    rom.lmp_subver >> 13, (rom.lmp_subver >> 8) & 0x1f, rom.lmp_subver & 0xff, rom.hci_rev & 0xfff,
+	    patched.lmp_subver >> 13, (patched.lmp_subver >> 8) & 0x1f, patched.lmp_subver & 0xff, patched.hci_rev & 0xfff);
 	say("bt: 6: before the patch %u.%u.%u build %u, after it %u.%u.%u build %u (as btbcm.c:497-499 prints them: the LMP "
 	    "subversion's three fields and the HCI revision's low 12 bits)%s\n", rom.lmp_subver >> 13, (rom.lmp_subver >> 8) & 0x1f,
 	    rom.lmp_subver & 0xff, rom.hci_rev & 0xfff, patched.lmp_subver >> 13, (patched.lmp_subver >> 8) & 0x1f,
 	    patched.lmp_subver & 0xff, patched.hci_rev & 0xfff, rom.hci_rev == patched.hci_rev && rom.lmp_subver ==
 	    patched.lmp_subver ? ": nothing changed, so the patch may not have taken" : "");
 	running = patched;
-	if (steps >= 7 && stage7()) {
-		goto out;
+	if (steps >= 7) {
+		bool ok7 = stage7();
+		hakios_keep("bt: 8895 stage7=%d baud=%u", ok7, link_baud);
+		if (ok7) {
+			goto out;
+		}
 	}
 done:
 	if (keep == 1 && powered) {
@@ -2210,8 +2133,23 @@ hakios_bcm4361_bt_init(void)
 	if (!PE_parse_boot_argn("bt", &steps, sizeof(steps)) || steps == 0) {
 		return;
 	}
-	if (pe_arm_get_soc_base_phys() != EXYNOS_SOC_BASE_PA) {
+	if (pe_arm_get_soc_base_phys() != 0x10000000) {
 		return;                 /* not the Exynos 9810's (the POCO's bt=N is hakios.bt.c's) */
+	}
+	{
+		DTEntry node;
+		void const *prop;
+		unsigned int size;
+		if (SecureDTLookupEntry(NULL, "/arm-io", &node) == kSuccess &&
+		    ((SecureDTGetProperty(node, "compatible", &prop, &size) == kSuccess &&
+		      size >= sizeof("samsung,exynos8895-io") &&
+		      strncmp((const char *)prop, "samsung,exynos8895-io", sizeof("samsung,exynos8895-io") - 1) == 0) ||
+		     (SecureDTGetProperty(node, "device_type", &prop, &size) == kSuccess &&
+		      size >= 8 &&
+		      (strncmp((const char *)prop, "dreamlte", 8) == 0 ||
+		       strncmp((const char *)prop, "greatlte", 8) == 0)))) {
+			is_8895 = true;
+		}
 	}
 	if (steps > 7) {
 		steps = 7;

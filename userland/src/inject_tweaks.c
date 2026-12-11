@@ -296,6 +296,33 @@ load_the_tweaks(void)
  * an answer -- and with none, it leaves the row out. When it has no answer after asking, it gets the
  * one it would have had from a phone without a SIM.
  */
+extern Boolean MGGetBoolAnswer(CFStringRef key);
+extern CFTypeRef MGCopyAnswer(CFStringRef key, CFDictionaryRef options);
+
+static Boolean
+my_MGGetBoolAnswer(CFStringRef key)
+{
+	if (key != NULL && (CFEqual(key, CFSTR("bluetooth")) || CFEqual(key, CFSTR("bluetooth-le")))) {
+		return true;
+	}
+	return MGGetBoolAnswer(key);
+}
+
+static CFTypeRef
+my_MGCopyAnswer(CFStringRef key, CFDictionaryRef options)
+{
+	if (key != NULL && (CFEqual(key, CFSTR("bluetooth")) || CFEqual(key, CFSTR("bluetooth-le")))) {
+		return CFRetain(kCFBooleanTrue);
+	}
+	return MGCopyAnswer(key, options);
+}
+
+__attribute__((used)) static const struct { const void *replacement, *replacee; } mg_interposers[]
+    __attribute__((section("__DATA,__interpose"))) = {
+	{ (const void *)my_MGGetBoolAnswer, (const void *)MGGetBoolAnswer },
+	{ (const void *)my_MGCopyAnswer, (const void *)MGCopyAnswer },
+};
+
 static IMP refresh_location_original;
 
 static void
@@ -328,6 +355,95 @@ location_services_row(void)
 	refresh_location_original = method_setImplementation(method, (IMP)refresh_location);
 }
 
+static IMP orig_has_cap, orig_cap_bool, orig_cap_ans;
+
+static BOOL
+is_bt_cap(id key)
+{
+	if (key == nil) {
+		return NO;
+	}
+	return CFEqual((CFTypeRef)key, CFSTR("bluetooth")) || CFEqual((CFTypeRef)key, CFSTR("bluetooth-le"));
+}
+
+static BOOL
+my_has_cap(id self, SEL cmd, id cap)
+{
+	if (is_bt_cap(cap)) {
+		return YES;
+	}
+	return ((BOOL (*)(id, SEL, id))orig_has_cap)(self, cmd, cap);
+}
+
+static BOOL
+my_cap_bool(id self, SEL cmd, id cap)
+{
+	if (is_bt_cap(cap)) {
+		return YES;
+	}
+	return ((BOOL (*)(id, SEL, id))orig_cap_bool)(self, cmd, cap);
+}
+
+static id
+my_cap_ans(id self, SEL cmd, id cap)
+{
+	if (is_bt_cap(cap)) {
+		return (id)kCFBooleanTrue;
+	}
+	return ((id (*)(id, SEL, id))orig_cap_ans)(self, cmd, cap);
+}
+
+static IMP orig_bt_enabled;
+
+static id
+my_bt_enabled(id self, SEL cmd, id spec)
+{
+	id r = ((id (*)(id, SEL, id))orig_bt_enabled)(self, cmd, spec);
+	Class bm = objc_getClass("BluetoothManager");
+	id m = bm != Nil ? ((id (*)(Class, SEL))objc_msgSend)(bm, sel_registerName("sharedInstance")) : nil;
+	int av = m ? ((BOOL (*)(id, SEL))objc_msgSend)(m, sel_registerName("available")) : -1;
+	int en = m ? ((BOOL (*)(id, SEL))objc_msgSend)(m, sel_registerName("enabled")) : -1;
+	int pw = m ? ((BOOL (*)(id, SEL))objc_msgSend)(m, sel_registerName("powered")) : -1;
+	long st = m ? ((long (*)(id, SEL))objc_msgSend)(m, sel_registerName("bluetoothState")) : -1;
+	say("hakios: tweaks: BTSDevicesController bluetoothEnabled -> %d (bm av=%d en=%d pw=%d st=%ld)\n",
+	    r ? ((int (*)(id, SEL))objc_msgSend)(r, sel_registerName("intValue")) : -1, av, en, pw, st);
+	return r;
+}
+
+static void
+bluetooth_capability_hook(void)
+{
+	dlopen("/System/Library/PrivateFrameworks/Preferences.framework/Preferences", RTLD_NOW);
+	Class cm = objc_getClass("PSCapabilityManager");
+	if (cm == Nil) {
+		say("hakios: tweaks: no PSCapabilityManager\n");
+		return;
+	}
+	Method m1 = class_getInstanceMethod(cm, sel_registerName("hasCapability:"));
+	Method m2 = class_getInstanceMethod(cm, sel_registerName("capabilityBoolAnswer:"));
+	Method m3 = class_getInstanceMethod(cm, sel_registerName("capabilityAnswer:"));
+	if (m1 != NULL) {
+		orig_has_cap = method_setImplementation(m1, (IMP)my_has_cap);
+	}
+	if (m2 != NULL) {
+		orig_cap_bool = method_setImplementation(m2, (IMP)my_cap_bool);
+	}
+	if (m3 != NULL) {
+		orig_cap_ans = method_setImplementation(m3, (IMP)my_cap_ans);
+	}
+	say("hakios: tweaks: PSCapabilityManager hooked (has=%d bool=%d ans=%d)\n", m1 != NULL, m2 != NULL, m3 != NULL);
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		Class bts = objc_getClass("BTSDevicesController");
+		if (bts != Nil) {
+			Method mb = class_getInstanceMethod(bts, sel_registerName("bluetoothEnabled:"));
+			if (mb != NULL) {
+				orig_bt_enabled = method_setImplementation(mb, (IMP)my_bt_enabled);
+				say("hakios: tweaks: hooked BTSDevicesController bluetoothEnabled:\n");
+			}
+		}
+	});
+}
+
 __attribute__((constructor))
 static void
 hakios_tweaks_init(void)
@@ -339,6 +455,8 @@ hakios_tweaks_init(void)
 	}
 	done = true;
 	if (executable_name() != NULL && strcmp(executable_name(), "Preferences") == 0) {
+		say("hakios: tweaks: Preferences MGGetBoolAnswer(bluetooth)=%d\n", (int)MGGetBoolAnswer(CFSTR("bluetooth")));
+		bluetooth_capability_hook();
 		location_services_row();
 	}
 	load_the_tweaks();
